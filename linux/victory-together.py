@@ -12,7 +12,8 @@ command, it works from the terminal:
     victory-together settings        show the kept settings and the runners found
     victory-together --help
 
-play's options: --game DIR, --runner proton|wine|PATH, --mp off|join|host,
+play's options: --game DIR, --engine xmem|revictory, --xmem DIR (your VIctory xmem
+folder with the multiplayer addons; sets --engine xmem), --runner proton|wine|PATH, --mp off|join|host,
 --name NAME, --addr ADDRESS, --port PORT, --prepare / --no-prepare,
 --extra "VICTORY_X=1; VICTORY_Y=2".
 
@@ -41,6 +42,10 @@ LOGS = os.path.join(DATA_DIR, "logs")
 
 DEFAULTS = {
     "game_dir": "",
+    # "xmem": a VIctory xmem folder with the multiplayer addons (its run.sh);
+    # "revictory": this release's victory.exe under Proton or Wine.
+    "engine": "revictory",
+    "xmem_dir": "",
     "runner": "",  # a proton or wine path; empty: the first found
     "victory_exe": os.path.join(DATA_DIR, "victory.exe"),
     "prepare": True,
@@ -82,10 +87,14 @@ def problem(s):
     """What stops a run, in words; None when it can start."""
     if not s["game_dir"] or not os.path.isfile(os.path.join(s["game_dir"], GAME_EXE)):
         return f"Choose the game folder (the one with {GAME_EXE})."
-    if not os.path.isfile(s["victory_exe"]):
-        return f"victory.exe was not found at {s['victory_exe']} (run the installer again)."
-    if not runner_path(s):
-        return "No Proton or Wine was found. Install Proton (Steam) or GE-Proton, or Wine with vkd3d-proton."
+    if s["engine"] == "xmem":
+        if not os.path.isfile(os.path.join(s["xmem_dir"], "run.sh")):
+            return "Choose your VIctory xmem folder (the one with run.sh)."
+    else:
+        if not os.path.isfile(s["victory_exe"]):
+            return f"victory.exe was not found at {s['victory_exe']} (run the installer again)."
+        if not runner_path(s):
+            return "No Proton or Wine was found. Install Proton (Steam) or GE-Proton, or Wine with vkd3d-proton."
     if s["mp"]:
         if not s["mp_name"].strip():
             return "Multiplayer needs a player name."
@@ -151,8 +160,43 @@ def windows_path(p):
     return "Z:" + os.path.abspath(p).replace("/", "\\")
 
 
+def mp_settings(s):
+    """The multiplayer variables, as the Windows launcher passes them."""
+    if not s["mp"]:
+        return []
+    out = [("VICTORY_MP", "1"), ("VICTORY_MP_MODE", s["mp_role"]), ("VICTORY_MP_NAME", s["mp_name"].strip()),
+           ("VICTORY_MP_PORT", str(s["mp_port"]).strip()),
+           ("VICTORY_MP_PUPPETS", "1"), ("VICTORY_MP_SPAWNTEST", "1"), ("VICTORY_CHEATS", "1")]
+    if s["mp_addr"].strip():
+        out.append(("VICTORY_MP_ADDR", s["mp_addr"].strip()))
+    return out
+
+
+def extra_settings(text):
+    out = []
+    for part in text.replace("\n", ";").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                out.append((k.strip(), v.strip()))
+    return out
+
+
+def xmem_command(s):
+    """xmem's own run.sh, with the settings after the mode (it clears VICTORY_* from the environment)."""
+    args = [os.path.join(s["xmem_dir"], "run.sh"), "play"]
+    if not s["prepare"]:
+        args.append("VICTORY_WARM=0")
+    args += [f"{k}={v}" for k, v in mp_settings(s) + extra_settings(s["extra"])]
+    env = dict(os.environ)
+    env["GAME"] = os.path.abspath(s["game_dir"])
+    return args, env
+
+
 def play_command(s):
     """The command and environment that play with these settings."""
+    if s["engine"] == "xmem":
+        return xmem_command(s)
     runner = runner_path(s)
     args = ["launch", "--game", windows_path(os.path.join(s["game_dir"], GAME_EXE)),
             "--prepare" if s["prepare"] else "--no-prepare"]
@@ -177,6 +221,10 @@ def play_command(s):
         env.setdefault("WINEDLLOVERRIDES", "d3d12,d3d12core=n,b")
         cmd = [runner, s["victory_exe"]] + args
     return cmd, env
+
+
+def work_dir(s):
+    return s["xmem_dir"] if s["engine"] == "xmem" else s["game_dir"]
 
 
 def server_command(s):
@@ -219,6 +267,14 @@ def cli_play(argv):
                 s["mp_role"] = v
         elif a in ("--name", "--addr", "--port"):
             s["mp_" + a[2:]] = val(); i += 1
+        elif a == "--engine":
+            v = val(); i += 1
+            if v not in ("xmem", "revictory"):
+                sys.exit("--engine is xmem or revictory")
+            s["engine"] = v
+        elif a == "--xmem":
+            s["xmem_dir"] = os.path.abspath(os.path.expanduser(val())); i += 1
+            s["engine"] = "xmem"
         elif a == "--extra":
             s["extra"] = val(); i += 1
         elif a == "--prepare":
@@ -236,7 +292,7 @@ def cli_play(argv):
     print("Running:", " ".join(cmd), flush=True)
     log = log_path("play")
     with open(log, "w", encoding="utf-8") as f:
-        p = subprocess.Popen(cmd, env=env, cwd=s["game_dir"], stdout=subprocess.PIPE,
+        p = subprocess.Popen(cmd, env=env, cwd=work_dir(s), stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, errors="replace")
         for line in p.stdout:
             sys.stdout.write(line)
@@ -357,14 +413,33 @@ def gui():
             refresh()
     ttk.Button(gd, text="Browse", command=browse).grid(row=0, column=1, padx=(6, 0))
     row(game, 0, "Game folder", gd)
+    engines = ttk.Frame(game)
+    ttk.Radiobutton(engines, text="VIctory xmem (your folder)", value="xmem", variable=v["engine"], command=lambda: refresh()).pack(side="left")
+    ttk.Radiobutton(engines, text="ReVIctory (Proton)", value="revictory", variable=v["engine"], command=lambda: refresh()).pack(side="left", padx=12)
+    row(game, 1, "Engine", engines)
+    xd = ttk.Frame(game)
+    xd.columnconfigure(0, weight=1)
+    ttk.Entry(xd, textvariable=v["xmem_dir"]).grid(row=0, column=0, sticky="we")
+
+    def browse_xmem():
+        d = filedialog.askdirectory(title="Your VIctory xmem folder (with run.sh)", initialdir=v["xmem_dir"].get() or os.path.expanduser("~"))
+        if d:
+            v["xmem_dir"].set(d)
+            refresh()
+    ttk.Button(xd, text="Browse", command=browse_xmem).grid(row=0, column=1, padx=(6, 0))
+    xmem_label = ttk.Label(game, text="xmem folder")
+    xmem_label.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+    xd.grid(row=2, column=1, sticky="we", pady=4)
     combo = ttk.Combobox(game, textvariable=runner_choice, values=labels, state="readonly")
-    row(game, 1, "Runner", combo)
-    ttk.Label(game, text="GE-Proton or Proton (Steam) recommended; Wine needs vkd3d-proton in the prefix.",
-              style="Dim.TLabel", wraplength=520).grid(row=2, column=1, sticky="w")
-    ttk.Checkbutton(game, text="Translate and warm shaders before playing", variable=v["prepare"]).grid(row=3, column=1, sticky="w", pady=8)
-    row(game, 4, "Launch overrides", ttk.Entry(game, textvariable=v["extra"]))
-    ttk.Label(game, text="VICTORY_* settings, as in the Windows launcher (KEY=VALUE; KEY=VALUE).",
-              style="Dim.TLabel").grid(row=5, column=1, sticky="w")
+    runner_label = ttk.Label(game, text="Runner")
+    runner_label.grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
+    combo.grid(row=3, column=1, sticky="we", pady=4)
+    engine_note = ttk.Label(game, text="", style="Dim.TLabel", wraplength=520)
+    engine_note.grid(row=4, column=1, sticky="w")
+    ttk.Checkbutton(game, text="Translate and warm shaders before playing", variable=v["prepare"]).grid(row=5, column=1, sticky="w", pady=8)
+    row(game, 6, "Launch overrides", ttk.Entry(game, textvariable=v["extra"]))
+    ttk.Label(game, text="VICTORY_* settings (KEY=VALUE; KEY=VALUE).",
+              style="Dim.TLabel").grid(row=7, column=1, sticky="w")
 
     # Multiplayer
     mp = ttk.Frame(book, padding=14)
@@ -414,6 +489,13 @@ def gui():
 
     def refresh(*_):
         gather()
+        xmem = s["engine"] == "xmem"
+        for w in (xmem_label, xd):
+            w.grid() if xmem else w.grid_remove()
+        for w in (runner_label, combo):
+            w.grid_remove() if xmem else w.grid()
+        engine_note.configure(text="Your xmem build with the multiplayer addons (VIctory-Together-xmem); it runs through its own run.sh and run.conf."
+                              if xmem else "GE-Proton or Proton (Steam) recommended; Wine needs vkd3d-proton in the prefix.")
         addr_label.configure(text="Address" if s["mp_role"] == "join" else "Listen on (blank: all)")
         why = problem(s)
         if s["mp"] and s["mp_role"] == "host":
@@ -453,7 +535,7 @@ def gui():
         cmd, env = play_command(s)
         out("$ " + " ".join(cmd))
         try:
-            proc = subprocess.Popen(cmd, env=env, cwd=s["game_dir"], stdout=subprocess.PIPE,
+            proc = subprocess.Popen(cmd, env=env, cwd=work_dir(s), stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace")
         except OSError as e:
             messagebox.showerror(APP, f"The game could not start: {e}")

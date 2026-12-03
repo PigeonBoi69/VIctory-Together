@@ -14,9 +14,14 @@
 #   VT_SERVER_ONLY=1        only the dedicated server (no game needed)
 #   VT_VERSION=v0.1.0-alpha a particular release instead of the newest
 #   VT_GAME_DIR=/path       the game folder, kept for the launcher
+#   VT_XMEM_DIR=/path       your VIctory xmem folder (setup.sh done): it is switched to the
+#                           xmem build with the multiplayer addons (VIctory-Together-xmem,
+#                           branch `together`) and rebuilt with its build.sh; the launcher
+#                           is set to use it
 set -euo pipefail
 
 REPO="PigeonBoi69/VIctory-Together"
+XMEM_REPO="PigeonBoi69/VIctory-Together-xmem"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}/victory-together"
 BIN="$HOME/.local/bin"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -99,6 +104,34 @@ s["game_dir"] = os.path.abspath(sys.argv[1])
 json.dump(s, open(p, "w"), indent=2)
 PY
     fi
+fi
+
+if [ -n "${VT_XMEM_DIR:-}" ]; then
+    X="$(cd "$VT_XMEM_DIR" 2>/dev/null && pwd)" || fail "VT_XMEM_DIR: no folder $VT_XMEM_DIR"
+    [ -f "$X/run.sh" ] && [ -f "$X/build.sh" ] && [ -d "$X/.git" ] || fail "$X is not a VIctory xmem git folder (no run.sh, build.sh or .git)."
+    command -v git >/dev/null || fail "git is needed."
+    say "Switching $X to the xmem build with the multiplayer addons"
+    if ! git -C "$X" diff --quiet || ! git -C "$X" diff --cached --quiet; then
+        git -C "$X" stash push -q -m "before VIctory Together" && say "  (your local changes there are kept in: git stash list)"
+    fi
+    git -C "$X" remote get-url together >/dev/null 2>&1 || git -C "$X" remote add together "https://github.com/$XMEM_REPO.git"
+    git -C "$X" fetch -q together || fail "Could not fetch $XMEM_REPO."
+    git -C "$X" checkout -q -B together together/main
+    say "  building (a few minutes)..."
+    (cd "$X" && ./build.sh) || fail "build.sh failed in $X (its output is above)."
+    python3 - "$X" <<'PY' || true
+import json, os, sys
+d = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "victory-together")
+os.makedirs(d, exist_ok=True)
+p = os.path.join(d, "settings.json")
+try:
+    s = json.load(open(p))
+except Exception:
+    s = {}
+s["engine"], s["xmem_dir"] = "xmem", sys.argv[1]
+json.dump(s, open(p, "w"), indent=2)
+PY
+    say "  done: the launcher plays with $X (back to xmem's own: git -C $X checkout main)"
 fi
 
 say ""

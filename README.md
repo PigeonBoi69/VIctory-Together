@@ -56,6 +56,12 @@ bans and console commands: [server/README.md](server/README.md).
 ## Linux
 
 A Linux launcher with the multiplayer settings is in [linux/](linux/README.md).
+On AMD it can run [VIctory xmem](https://github.com/lobomfz/VIctory-xmem) with these
+addons ([VIctory-Together-xmem](https://github.com/PigeonBoi69/VIctory-Together-xmem)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/PigeonBoi69/VIctory-Together/main/linux/install.sh | VT_XMEM_DIR=~/VIctory-xmem bash
+```
 
 ## Building from source
 
