@@ -133,6 +133,9 @@ def find_runners():
         for pattern in pattern_sets:
             for p in sorted(glob.glob(pattern), reverse=True):
                 label = os.path.basename(os.path.dirname(p))
+                # (A Proton for another CPU, such as GE-Proton's aarch64 build, cannot run here.)
+                if "aarch64" in label.lower() or "arm64" in label.lower():
+                    continue
                 if all(p != q for _, q in found):
                     found.append((label, p))
     # GE-Proton (custom tools) before Valve's; within each, the highest name first.
