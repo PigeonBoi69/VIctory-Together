@@ -117,8 +117,6 @@ if [ -n "${VT_XMEM_DIR:-}" ]; then
     git -C "$X" remote get-url together >/dev/null 2>&1 || git -C "$X" remote add together "https://github.com/$XMEM_REPO.git"
     git -C "$X" fetch -q together || fail "Could not fetch $XMEM_REPO."
     git -C "$X" checkout -q -B together together/main
-    say "  building (a few minutes)..."
-    (cd "$X" && ./build.sh) || fail "build.sh failed in $X (its output is above)."
     python3 - "$X" <<'PY' || true
 import json, os, sys
 d = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "victory-together")
@@ -131,6 +129,8 @@ except Exception:
 s["engine"], s["xmem_dir"] = "xmem", sys.argv[1]
 json.dump(s, open(p, "w"), indent=2)
 PY
+    say "  building (a few minutes)..."
+    (cd "$X" && ./build.sh) || fail "build.sh failed in $X (its output is above); fix that and run ./build.sh there."
     say "  done: the launcher plays with $X (back to xmem's own: git -C $X checkout main)"
 fi
 
