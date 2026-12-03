@@ -23,22 +23,6 @@ the server, on a box without the game: `VT_SERVER_ONLY=1` before `bash`.
 Needs Python 3 and, for the window, Tk (`python3-tk` on Debian/Ubuntu, `python3-tkinter`
 on Fedora, `tk` on Arch). Without Tk, the terminal commands below work the same.
 
-## With VIctory xmem (recommended on AMD)
-
-If [VIctory xmem](https://github.com/lobomfz/VIctory-xmem) already runs on your PC, use
-its build with the multiplayer addons,
-[VIctory-Together-xmem](https://github.com/PigeonBoi69/VIctory-Together-xmem). This line
-installs the launcher, switches your xmem folder to that build (your Mesa and
-vkd3d-proton builds are kept) and rebuilds it:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/PigeonBoi69/VIctory-Together/main/linux/install.sh | VT_XMEM_DIR=~/VIctory-xmem bash
-```
-
-Then in the launcher the engine is **VIctory xmem**, and PLAY runs your folder's
-`run.sh play` with the multiplayer settings. Back to xmem's own build:
-`git -C ~/VIctory-xmem checkout main && ~/VIctory-xmem/build.sh`.
-
 ## The launcher
 
 `victory-together` opens the window:

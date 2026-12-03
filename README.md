@@ -41,6 +41,25 @@ game: `$env:VT_SERVER_ONLY = '1'` first.
 Walk near each other: within a few seconds, the other player appears as a character that
 follows where they go. F1 opens the in-game menu with the player list.
 
+What is shared between players:
+
+- **Where everyone is**, as a character that follows them (walking animation still to come).
+- **Cars**: a player driving shows up in the others' games in a car of the same model,
+  moving and tilting as theirs does (one remote car at a time for now; its driver is not
+  seated yet).
+- **Time of day and weather**: everyone gets the first player's clock and weather (the
+  host's, or with a dedicated server the player who joined first).
+- **Wanted level**: stars are shown in the player list, and a player near someone wanted
+  gets the same stars, so the police come for both (`VICTORY_MP_SHARED_WANTED=0` turns that
+  off; `VICTORY_MP_WORLD=0` turns off clock and weather sharing).
+
+## Game saves: back up, share, skip ahead
+
+**GAME & TOOLS** tab: **BACK UP SAVE** packs your saves into one `.zip`; **LOAD SAVE** loads
+one in their place (your current saves are packed into a backup first). Give a friend your
+save pack and they can skip to where you are. The Linux launcher's **SAVES** tab does the
+same with the same files, and so does `victory saves backup|load FILE`.
+
 ## Dedicated server
 
 The server is only the hub (it is not a player) and needs nothing of the game:

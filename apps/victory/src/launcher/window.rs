@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -152,6 +153,8 @@ enum What {
     Warm,
     WarmAll,
     ToolsLogs,
+    SaveBackup,
+    SaveLoad,
     // Multiplayer tab (experimental)
     MpEnable,
     MpMode,
@@ -195,7 +198,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 37] = [
+const WIDGETS: [Widget; 39] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -232,7 +235,9 @@ const WIDGETS: [Widget; 37] = [
     button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 336, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
     button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
     button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 438, 240, 40], "Opens the folder where run logs and launcher output are kept."),
+    button(What::SaveBackup, Scope::Tab(Tab::Tools), "BACK UP SAVE", [42, 438, 204, 40], "Packs your game saves into one .zip: a backup, or a save to share. Friends load it to skip to where you are."),
+    button(What::SaveLoad, Scope::Tab(Tab::Tools), "LOAD SAVE", [260, 438, 204, 40], "Loads a save pack (.zip) in place of your saves. Your current saves are packed into the backups folder first."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [478, 438, 204, 40], "Opens the folder where run logs and launcher output are kept."),
     // --- Multiplayer tab (experimental) ---
     row(What::MpEnable, Tab::Multiplayer, Kind::Switch, "Enable multiplayer (experimental)", 104, "Off by default. With it off the game starts exactly as without this tab. It only passes the settings below on to the game; see the README."),
     row(What::MpMode, Tab::Multiplayer, Kind::Step, "Role", 146, "Host a session for friends, or join a friend's. A host needs its UDP port reachable (a port forward, or a VPN such as Tailscale)."),
@@ -862,7 +867,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
             meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
         }
-        What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs => {
+        What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs | What::SaveBackup | What::SaveLoad => {
             let found = Path::new(&s.choices.exe).is_file();
             meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
             match s.cache {
@@ -951,7 +956,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.text("SHADERS & PIPELINE CACHE", [42, 306, 260, 22], 13, 700, INK, LINE);
             let (summary, scol) = cache_summary(s.cache);
             c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
+            c.text("SAVES & DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
         }
         Tab::Multiplayer => {
             c.text("SESSION", [42, 74, 640, 22], 13, 700, INK, LINE);
@@ -1431,6 +1436,93 @@ fn show(window: HWND, c: Choices) {
     again(window);
 }
 
+/// A file chosen in the system's dialog (`save`: a name to write).
+fn pick_file(window: HWND, save: bool, title: &str, filter: &str, name: &str) -> Option<std::path::PathBuf> {
+    let mut file: Vec<u16> = name.encode_utf16().collect();
+    file.resize(1024, 0);
+    let filter = wide(filter);
+    let title = wide(title);
+    let ext = wide("zip");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrDefExt: ext.as_ptr(),
+        Flags: OFN_HIDEREADONLY | OFN_NOCHANGEDIR | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
+        ..Default::default()
+    };
+    // SAFETY: a filled description whose buffers outlive the call.
+    let ok = unsafe { if save { GetSaveFileNameW(&mut dialog) } else { GetOpenFileNameW(&mut dialog) } };
+    (ok != 0).then(|| {
+        let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+        std::path::PathBuf::from(String::from_utf16_lossy(&file[..n]))
+    })
+}
+
+fn ask(window: HWND, text: &str) -> bool {
+    // SAFETY: NUL-terminated texts.
+    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+fn tell(window: HWND, text: &str) {
+    // SAFETY: NUL-terminated texts.
+    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+const SAVE_FILTER: &str = "Save packs (*.zip)\0*.zip\0";
+
+fn save_backup(window: HWND) {
+    let data = super::data_dir();
+    let (title, saves) = crate::savepack::saves_dir(&data);
+    if !saves.is_dir() {
+        return say(window, &format!("There are no game saves yet (looked in {}). Play until the game saves, then try again.", saves.display()));
+    }
+    let name = format!("VIctory-save-{}.zip", crate::savepack::stamp());
+    let Some(out) = pick_file(window, true, "Back up your game saves", SAVE_FILTER, &name) else { return };
+    match crate::savepack::export(&title, &saves, &out, "") {
+        Result::Ok(info) => {
+            status(window, &format!("Saves backed up: {} files to {}", info.files, out.display()));
+            tell(window, &format!("Your saves are in\n{}\n\nKeep it as a backup, or give it to a friend: they load it with LOAD SAVE.", out.display()));
+        }
+        Err(e) => say(window, &format!("The saves could not be packed: {e:#}")),
+    }
+}
+
+fn save_load(window: HWND) {
+    let Some(pack) = pick_file(window, false, "Load a save pack", SAVE_FILTER, "") else { return };
+    let info = match crate::savepack::read(&pack) {
+        Result::Ok((info, _)) => info,
+        Err(e) => return say(window, &format!("{e:#}")),
+    };
+    let data = super::data_dir();
+    let backups = home().map(|h| h.join("backups")).unwrap_or_else(|_| data.join("backups"));
+    let made = if info.made.is_empty() { String::new() } else { format!(", made {}", info.made) };
+    let note = if info.note.is_empty() { String::new() } else { format!("\nNote: {}", info.note) };
+    let text = format!(
+        "Load this save pack?\n\n{} ({} files{made}){note}\n\nIt replaces your game saves. Your current saves are packed into\n{}\nfirst, so you can load them back.",
+        pack.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        info.files,
+        backups.display()
+    );
+    if !ask(window, &text) {
+        return;
+    }
+    match crate::savepack::import(&pack, &data, &backups) {
+        Result::Ok(done) => {
+            let mut kept = done.backup.map(|b| format!("\n\nYour previous saves: {}", b.display())).unwrap_or_default();
+            if let Some((from, to)) = &done.moved_user {
+                kept += &format!("\n\n(The pack's player folder {from} was put in this PC's, {to}.)");
+            }
+            status(window, "Save pack loaded. Press PLAY and load it in the game.");
+            tell(window, &format!("Loaded {} files. Start the game and load the save from its menu.{kept}", done.info.files));
+        }
+        Err(e) => say(window, &format!("The save pack was not loaded: {e:#}\n\nYour saves are as they were.")),
+    }
+}
+
 fn browse(window: HWND) {
     let mut file = vec![0u16; 1024];
     let filter = wide(&format!("The game ({TITLE})\0{TITLE}\0Programs\0*.exe\0"));
@@ -1567,6 +1659,8 @@ fn act(window: HWND, what: What) {
             return;
         }
         What::MpServer => return run_server(window),
+        What::SaveBackup => return save_backup(window),
+        What::SaveLoad => return save_load(window),
         What::Shaders => vec![Job::Shaders],
         What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],

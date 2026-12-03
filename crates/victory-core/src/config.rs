@@ -49,10 +49,16 @@ struct FilePaths {
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
+        Self::load_in(Path::new(""))
+    }
+
+    /// [`Config::load`] as a process started in `dir` sees it (its
+    /// `victory.toml`; `VICTORY_CONFIG` and the variables still win).
+    pub fn load_in(dir: &Path) -> Result<Self> {
         let explicit = explicit_config_path(|k| std::env::var_os(k));
         let path = explicit
             .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
+            .unwrap_or_else(|| dir.join("victory.toml"));
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;

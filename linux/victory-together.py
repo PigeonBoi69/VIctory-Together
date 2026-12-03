@@ -10,6 +10,10 @@ command, it works from the terminal:
     victory-together play [options]  play with the kept settings (options change and keep them)
     victory-together server          run the dedicated server here (Ctrl-C stops it)
     victory-together settings        show the kept settings and the runners found
+    victory-together saves where | backup FILE [NOTE] | info FILE | load FILE
+                                     game save packs (the same .zip as the Windows launcher's)
+    victory-together get-proton      download the newest GE-Proton (x86_64) for Steam
+    victory-together update          the newest release (and, with xmem, its build)
     victory-together --help
 
 play's options: --game DIR, --engine xmem|revictory, --xmem DIR (your VIctory xmem
@@ -72,6 +76,13 @@ def load():
         pass
     if not s["mp_name"]:
         s["mp_name"] = os.environ.get("USER", "Player")[:24]
+    # Found by themselves the first time: an xmem folder, and the game its run.conf names.
+    if not s["xmem_dir"]:
+        s["xmem_dir"] = find_xmem()
+        if s["xmem_dir"] and not os.path.exists(SETTINGS):
+            s["engine"] = "xmem"
+    if not s["game_dir"] and s["xmem_dir"]:
+        s["game_dir"] = xmem_game_dir(s["xmem_dir"])
     return s
 
 
@@ -213,6 +224,8 @@ def play_command(s):
     args += ["--extra", s["extra"]]
     env = dict(os.environ)
     os.makedirs(PREFIX, exist_ok=True)
+    # The game's data (and so its saves) in a known place, for the SAVES tab.
+    env["VICTORY_DATA_DIR"] = windows_path(os.path.join(DATA_DIR, "data"))
     if is_proton(runner):
         env["STEAM_COMPAT_DATA_PATH"] = PREFIX
         roots = steam_roots()
@@ -243,6 +256,200 @@ def server_command(s):
 def log_path(kind):
     os.makedirs(LOGS, exist_ok=True)
     return os.path.join(LOGS, f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+
+
+# ---------------------------------------------------------------- save packs
+#
+# The same packs as the Windows launcher's BACK UP SAVE / LOAD SAVE: a .zip of the
+# title's saves folder (under saves/) with VICTORY-SAVE.txt (format, title, made, note).
+
+PACK_MANIFEST = "VICTORY-SAVE.txt"
+DEFAULT_TITLE = "7952987A"
+PACK_MAX_BYTES = 512 << 20
+BACKUPS = os.path.join(DATA_DIR, "backups")
+
+
+def data_location(s):
+    """Where the game keeps its data (the saves are in it) for the chosen engine."""
+    if s["engine"] == "xmem" and s["xmem_dir"]:
+        return os.path.join(s["xmem_dir"], "local", "data")
+    return os.path.join(DATA_DIR, "data")
+
+
+def saves_location(s):
+    """(title, saves folder): the one title folder with saves in it, else the default title's."""
+    data = data_location(s)
+    titles = [t for t in (os.listdir(data) if os.path.isdir(data) else []) if os.path.isdir(os.path.join(data, t, "saves"))]
+    title = titles[0] if len(titles) == 1 else DEFAULT_TITLE
+    return title, os.path.join(data, title, "saves")
+
+
+def _safe_part(part):
+    ok = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_~%. ")
+    return bool(part) and part not in (".", "..") and len(part) <= 255 and all(c in ok for c in part)
+
+
+def pack_export(title, saves, out, note=""):
+    import zipfile
+    files = []
+    for dirpath, _dirs, names in os.walk(saves):
+        for n in names:
+            full = os.path.join(dirpath, n)
+            files.append((os.path.relpath(full, saves).replace(os.sep, "/"), full))
+    if not files:
+        raise RuntimeError(f"there are no saves at {saves} yet")
+    files.sort()
+    made = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    note = note.replace("\n", " ").replace("\r", " ")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    tmp = out + ".part"
+    total = 0
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(PACK_MANIFEST, f"format=1\ntitle={title}\nmade={made}\nnote={note}\nby=VIctory Together\n")
+        for rel, full in files:
+            z.write(full, "saves/" + rel)
+            total += os.path.getsize(full)
+    os.replace(tmp, out)
+    return {"title": title, "made": made, "note": note, "files": len(files), "bytes": total}
+
+
+def pack_read(path):
+    """The pack's manifest and files (relative to saves/), checked; raises on anything wrong."""
+    import zipfile
+    info = {"title": "", "made": "", "note": "", "files": 0, "bytes": 0}
+    files = []
+    with zipfile.ZipFile(path) as z:
+        entries = z.infolist()
+        if len(entries) > 20000 or sum(e.file_size for e in entries) > PACK_MAX_BYTES:
+            raise RuntimeError("the pack is too big to be a save pack")
+        for e in entries:
+            if e.flag_bits & 1:
+                raise RuntimeError(f"{e.filename} is encrypted")
+            if e.filename == PACK_MANIFEST:
+                for line in z.read(e).decode("utf-8", "replace").splitlines():
+                    k, _, val = line.partition("=")
+                    if k == "format" and val.strip() != "1":
+                        raise RuntimeError(f"a save pack of a newer kind (format {val}); update the launcher")
+                    if k in ("title", "made", "note"):
+                        info[k] = val.strip()
+            elif e.filename.endswith("/"):
+                continue
+            elif e.filename.startswith("saves/"):
+                rel = e.filename[len("saves/"):]
+                if not rel or not all(_safe_part(p) for p in rel.split("/")):
+                    raise RuntimeError(f"the pack names a file it must not: {e.filename}")
+                data = z.read(e)  # (checks the CRC)
+                info["bytes"] += len(data)
+                files.append((rel, data))
+            else:
+                raise RuntimeError(f"the pack has a file outside saves/: {e.filename}")
+    if not files:
+        raise RuntimeError("the pack has no saves in it")
+    info["title"] = info["title"] or DEFAULT_TITLE
+    if not _safe_part(info["title"]):
+        raise RuntimeError(f"the pack names a title it must not: {info['title']}")
+    info["files"] = len(files)
+    return info, files
+
+
+def pack_import(path, s):
+    """Loads a pack in place of the saves (packing those into BACKUPS first). Returns (info, backup or None)."""
+    info, files = pack_read(path)
+    data = data_location(s)
+    title_dir = os.path.join(data, info["title"])
+    saves = os.path.join(title_dir, "saves")
+    theirs = sorted({rel.split("/", 1)[0] for rel, _ in files if "/" in rel})
+    ours = sorted(d for d in (os.listdir(saves) if os.path.isdir(saves) else []) if os.path.isdir(os.path.join(saves, d)))
+    if len(theirs) == 1 and len(ours) == 1 and theirs != ours:
+        files = [(ours[0] + rel[len(theirs[0]):] if rel.startswith(theirs[0] + "/") else rel, b) for rel, b in files]
+    backup = None
+    if os.path.isdir(saves) and any(fs for _, _, fs in os.walk(saves)):
+        backup = os.path.join(BACKUPS, f"{info['title']}-before-load-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+        pack_export(info["title"], saves, backup, "kept before a save pack was loaded")
+    incoming, outgoing = os.path.join(title_dir, "saves.loading"), os.path.join(title_dir, "saves.replaced")
+    shutil.rmtree(incoming, ignore_errors=True)
+    shutil.rmtree(outgoing, ignore_errors=True)
+    for rel, b in files:
+        p = os.path.join(incoming, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b)
+    if os.path.exists(saves):
+        os.rename(saves, outgoing)
+    try:
+        os.rename(incoming, saves)
+    except OSError:
+        if os.path.exists(outgoing):
+            os.rename(outgoing, saves)
+        raise
+    shutil.rmtree(outgoing, ignore_errors=True)
+    return info, backup
+
+
+def game_running():
+    try:
+        out = subprocess.run(["pgrep", "-f", "victory.exe"], capture_output=True, text=True).stdout
+        return bool(out.strip())
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- finding things
+
+def find_xmem():
+    """A VIctory xmem folder in the usual places (one with run.sh and .victory-root)."""
+    home = os.path.expanduser("~")
+    for cand in [os.path.join(home, "VIctory-xmem")] + sorted(glob.glob(os.path.join(home, "*"))) + sorted(glob.glob(os.path.join(home, "*", "*"))):
+        if os.path.isfile(os.path.join(cand, "run.sh")) and os.path.exists(os.path.join(cand, ".victory-root")):
+            return cand
+    return ""
+
+
+def xmem_game_dir(xmem_dir):
+    """The GAME= that xmem's run.conf names."""
+    try:
+        with open(os.path.join(xmem_dir, "run.conf"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("GAME="):
+                    return line[5:].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def get_ge_proton(say):
+    """Downloads the newest GE-Proton for this CPU (x86_64) into Steam's compatibilitytools.d."""
+    import tarfile
+    import urllib.request
+    api = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
+    with urllib.request.urlopen(urllib.request.Request(api, headers={"User-Agent": "VIctoryTogether-launcher"}), timeout=30) as r:
+        rel = json.load(r)
+    asset = next((a for a in rel.get("assets", []) if a["name"].endswith("x86_64.tar.gz")), None)
+    if not asset:
+        raise RuntimeError("no x86_64 build in GE-Proton's newest release")
+    dest = os.path.expanduser("~/.local/share/Steam/compatibilitytools.d")
+    os.makedirs(dest, exist_ok=True)
+    say(f"Downloading {asset['name']} ({asset['size'] >> 20} MB)...")
+    tmp = os.path.join(dest, asset["name"] + ".part")
+    urllib.request.urlretrieve(asset["browser_download_url"], tmp)
+    say("Unpacking...")
+    with tarfile.open(tmp) as t:
+        for m in t.getmembers():
+            if m.name.startswith("/") or ".." in m.name.split("/"):
+                raise RuntimeError(f"an odd file in the download: {m.name}")
+        t.extractall(dest)
+    os.remove(tmp)
+    say(f"Installed {rel.get('tag_name')} into {dest}")
+
+
+UPDATE_URL = "https://raw.githubusercontent.com/PigeonBoi69/VIctory-Together/main/linux/install.sh"
+
+
+def update_command(s):
+    env = dict(os.environ)
+    if s["engine"] == "xmem" and s["xmem_dir"]:
+        env["VT_XMEM_DIR"] = s["xmem_dir"]
+    return ["bash", "-c", f"set -o pipefail; curl -fsSL {UPDATE_URL} | bash"], env
 
 
 # ---------------------------------------------------------------- terminal
@@ -317,6 +524,32 @@ def cli_server(argv):
         return subprocess.call(cmd)
     except KeyboardInterrupt:
         return 0
+
+
+def cli_saves(argv):
+    s = load()
+    title, saves = saves_location(s)
+    try:
+        if argv[:1] == ["where"]:
+            print(saves)
+        elif argv[:1] == ["backup"] and len(argv) >= 2:
+            info = pack_export(title, saves, os.path.abspath(argv[1]), " ".join(argv[2:]))
+            print(f"{info['files']} files ({info['bytes'] // 1024} KB) of {title} packed into {argv[1]}")
+        elif argv[:1] == ["info"] and len(argv) == 2:
+            info, _ = pack_read(argv[1])
+            print(f"title {info['title']}  made {info['made']}  files {info['files']}  ({info['bytes'] // 1024} KB)  note: {info['note']}")
+        elif argv[:1] == ["load"] and len(argv) == 2:
+            if game_running():
+                sys.exit("The game is running: close it first.")
+            info, backup = pack_import(argv[1], s)
+            print(f"{info['files']} files loaded into {saves_location(s)[1]}")
+            if backup:
+                print(f"the saves it replaced: {backup}")
+        else:
+            sys.exit("usage: victory-together saves where | backup FILE [NOTE] | info FILE | load FILE")
+    except (OSError, RuntimeError, ValueError) as e:
+        sys.exit(f"{e}")
+    return 0
 
 
 def cli_settings():
@@ -443,6 +676,34 @@ def gui():
     row(game, 6, "Launch overrides", ttk.Entry(game, textvariable=v["extra"]))
     ttk.Label(game, text="VICTORY_* settings (KEY=VALUE; KEY=VALUE).",
               style="Dim.TLabel").grid(row=7, column=1, sticky="w")
+    tools = ttk.Frame(game)
+    tools.grid(row=8, column=1, sticky="w", pady=(16, 0))
+    proton_btn = ttk.Button(tools, text="GET GE-PROTON")
+    proton_btn.pack(side="left")
+    update_btn = ttk.Button(tools, text="UPDATE VICTORY TOGETHER")
+    update_btn.pack(side="left", padx=8)
+
+    # Saves
+    sv = ttk.Frame(book, padding=14)
+    sv.columnconfigure(1, weight=1)
+    ttk.Label(sv, text="Back up your game saves, share them, or load a friend's to skip to where they are.",
+              style="Dim.TLabel", wraplength=560).grid(row=0, column=0, columnspan=2, sticky="w")
+    saves_where = ttk.Label(sv, text="", wraplength=560)
+    saves_where.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 8))
+    sbtn = ttk.Frame(sv)
+    sbtn.grid(row=2, column=0, columnspan=2, sticky="w")
+    backup_btn = ttk.Button(sbtn, text="BACK UP SAVE")
+    backup_btn.pack(side="left")
+    load_btn = ttk.Button(sbtn, text="LOAD SAVE")
+    load_btn.pack(side="left", padx=8)
+    open_btn = ttk.Button(sbtn, text="OPEN SAVES FOLDER")
+    open_btn.pack(side="left")
+    ttk.Label(sv, text="Loading a save pack replaces your saves; the ones it replaces are packed into the backups first:",
+              style="Dim.TLabel", wraplength=560).grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 4))
+    backups_list = tk.Listbox(sv, height=6, bg="#16101f", fg=INK, relief="flat", highlightthickness=0, selectbackground=PINK)
+    backups_list.grid(row=4, column=0, columnspan=2, sticky="we")
+    restore_btn = ttk.Button(sv, text="LOAD THE SELECTED BACKUP")
+    restore_btn.grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
 
     # Multiplayer
     mp = ttk.Frame(book, padding=14)
@@ -471,6 +732,7 @@ def gui():
     # Log
     logf = ttk.Frame(book, padding=8)
     book.add(logf, text="LOG")
+    book.insert(logf, sv, text="SAVES")
     text = tk.Text(logf, bg="#16101f", fg=INK, insertbackground=INK, wrap="word", relief="flat", font=("monospace", 9))
     text.pack(fill="both", expand=True)
 
@@ -487,8 +749,9 @@ def gui():
     status.pack(side="left", fill="x", expand=True)
     play_btn = ttk.Button(foot, text="▶  PLAY", style="Play.TButton")
     play_btn.pack(side="right")
+    stop_btn = ttk.Button(foot, text="STOP")
 
-    state = {"game": None, "server": None}
+    state = {"game": None, "server": None, "busy": False}
 
     def refresh(*_):
         gather()
@@ -508,11 +771,24 @@ def gui():
         else:
             mp_note.configure(text="Off: the game starts as it always does.")
         if state["game"]:
-            status.configure(text="The game is running.")
+            status.configure(text="The game is running (its output is on the LOG tab).")
+            stop_btn.pack(side="right", padx=8)
         else:
             status.configure(text=why or ("Ready." + (" Multiplayer on." if s["mp"] else "")))
-        play_btn.state(["disabled"] if (why or state["game"]) else ["!disabled"])
+            stop_btn.pack_forget()
+        play_btn.state(["disabled"] if (why or state["game"] or state["busy"]) else ["!disabled"])
         server_btn.configure(text="STOP SERVER" if state["server"] else "RUN DEDICATED SERVER")
+        proton_btn.pack(side="left", before=update_btn) if (not xmem and not any(is_proton(p) for _, p in find_runners())) else proton_btn.pack_forget()
+        for b in (backup_btn, load_btn, restore_btn, update_btn, proton_btn):
+            b.state(["disabled"] if (state["game"] or state["busy"]) else ["!disabled"])
+        title, saves = saves_location(s)
+        n = sum(len(fs) for _, _, fs in os.walk(saves)) if os.path.isdir(saves) else 0
+        saves_where.configure(text=f"Your saves ({n} files): {saves}" if n else f"No saves yet at {saves}: play until the game saves.")
+        have = sorted(glob.glob(os.path.join(BACKUPS, "*.zip")), reverse=True)
+        if list(backups_list.get(0, "end")) != [os.path.basename(p) for p in have]:
+            backups_list.delete(0, "end")
+            for p in have:
+                backups_list.insert("end", os.path.basename(p))
 
     for var in v.values():
         var.trace_add("write", lambda *_: root.after_idle(refresh))
@@ -539,7 +815,7 @@ def gui():
         out("$ " + " ".join(cmd))
         try:
             proc = subprocess.Popen(cmd, env=env, cwd=work_dir(s), stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, errors="replace")
+                                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         except OSError as e:
             messagebox.showerror(APP, f"The game could not start: {e}")
             return
@@ -549,10 +825,125 @@ def gui():
         def done(code):
             state["game"] = None
             refresh()
-            root.deiconify()
+            if code not in (0, -signal.SIGTERM, -signal.SIGKILL):
+                messagebox.showwarning(APP, f"The game ended with {code}. What it said is on the LOG tab.")
         threading.Thread(target=pump, args=(proc, "The game", log_path("play"), done), daemon=True).start()
         refresh()
-        root.iconify()
+
+    def stop():
+        proc = state["game"]
+        if not proc:
+            return
+        out("--- stopping the game")
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+        def hard():
+            if state["game"] is proc and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        root.after(8000, hard)
+
+    def background(name, work):
+        """Runs work(say) on a thread, its lines on the LOG tab."""
+        state["busy"] = True
+        book.select(logf)
+        refresh()
+
+        def run():
+            try:
+                work(out)
+                out(f"--- {name}: done")
+            except Exception as e:  # noqa: BLE001 (shown to the user)
+                out(f"--- {name} failed: {e}")
+                root.after(0, lambda: messagebox.showerror(APP, f"{name} failed: {e}"))
+            finally:
+                state["busy"] = False
+                root.after(0, refresh)
+        threading.Thread(target=run, daemon=True).start()
+
+    def get_proton():
+        def work(say):
+            get_ge_proton(say)
+            new = find_runners()
+            root.after(0, lambda: (combo.configure(values=[lab for lab, _ in new]), by_label.update(dict(new)),
+                                   runner_choice.set(new[0][0] if new else "")))
+        background("Getting GE-Proton", work)
+
+    def update():
+        gather()
+        save(s)
+        cmd, env = update_command(s)
+
+        def work(say):
+            p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            for line in p.stdout:
+                say(line.rstrip("\n"))
+            if p.wait() != 0:
+                raise RuntimeError("the installer stopped (see the LOG tab)")
+            say("Updated. Close and open the launcher to use the new one.")
+        background("Updating", work)
+
+    def backup_save():
+        gather()
+        title, saves = saves_location(s)
+        if not os.path.isdir(saves):
+            messagebox.showwarning(APP, f"There are no game saves yet (looked in {saves}).")
+            return
+        out_path = filedialog.asksaveasfilename(title="Back up your game saves", defaultextension=".zip",
+                                                initialfile=f"VIctory-save-{time.strftime('%Y%m%d-%H%M%S')}.zip",
+                                                filetypes=[("Save packs", "*.zip")])
+        if not out_path:
+            return
+        try:
+            info = pack_export(title, saves, out_path)
+        except (OSError, RuntimeError) as e:
+            messagebox.showerror(APP, f"The saves could not be packed: {e}")
+            return
+        messagebox.showinfo(APP, f"Your saves ({info['files']} files) are in\n{out_path}\n\nKeep it as a backup, or give it to a friend: they load it with LOAD SAVE.")
+        refresh()
+
+    def load_pack(path):
+        if game_running() or state["game"]:
+            messagebox.showwarning(APP, "The game is running: close it first.")
+            return
+        try:
+            info, _ = pack_read(path)
+        except Exception as e:  # noqa: BLE001 (shown to the user)
+            messagebox.showerror(APP, f"{e}")
+            return
+        made = f", made {info['made']}" if info["made"] else ""
+        note = f"\nNote: {info['note']}" if info["note"] else ""
+        if not messagebox.askyesno(APP, f"Load this save pack?\n\n{os.path.basename(path)} ({info['files']} files{made}){note}\n\n"
+                                        f"It replaces your game saves. Your current saves are packed into\n{BACKUPS}\nfirst."):
+            return
+        try:
+            _, backup = pack_import(path, gather())
+        except Exception as e:  # noqa: BLE001 (shown to the user)
+            messagebox.showerror(APP, f"The save pack was not loaded: {e}\n\nYour saves are as they were.")
+            return
+        kept = f"\n\nYour previous saves: {backup}" if backup else ""
+        messagebox.showinfo(APP, f"Loaded {info['files']} files. Start the game and load the save from its menu.{kept}")
+        refresh()
+
+    def load_save():
+        path = filedialog.askopenfilename(title="Load a save pack", filetypes=[("Save packs", "*.zip"), ("All files", "*")])
+        if path:
+            load_pack(path)
+
+    def restore():
+        sel = backups_list.curselection()
+        if sel:
+            load_pack(os.path.join(BACKUPS, backups_list.get(sel[0])))
+
+    def open_saves():
+        _, saves = saves_location(gather())
+        os.makedirs(saves, exist_ok=True)
+        subprocess.Popen(["xdg-open", saves], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def server():
         if state["server"]:
@@ -585,7 +976,14 @@ def gui():
         refresh()
 
     play_btn.configure(command=play)
+    stop_btn.configure(command=stop)
     server_btn.configure(command=server)
+    proton_btn.configure(command=get_proton)
+    update_btn.configure(command=update)
+    backup_btn.configure(command=backup_save)
+    load_btn.configure(command=load_save)
+    restore_btn.configure(command=restore)
+    open_btn.configure(command=open_saves)
 
     def close():
         gather()
@@ -595,7 +993,7 @@ def gui():
         root.destroy()
     root.protocol("WM_DELETE_WINDOW", close)
     try:
-        book.select(min(int(s["tab"]), 1))
+        book.select(min(int(s["tab"]), 2))
     except (ValueError, tk.TclError):
         pass
     book.bind("<<NotebookTabChanged>>", lambda _e: s.update(tab=str(book.index("current"))))
@@ -617,6 +1015,14 @@ def main():
     if argv and argv[0] == "settings":
         cli_settings()
         return 0
+    if argv and argv[0] == "saves":
+        return cli_saves(argv[1:])
+    if argv and argv[0] == "get-proton":
+        get_ge_proton(print)
+        return 0
+    if argv and argv[0] == "update":
+        cmd, env = update_command(load())
+        return subprocess.call(cmd, env=env)
     if argv:
         print(f"unknown command {argv[0]}\n\n{__doc__}")
         return 2

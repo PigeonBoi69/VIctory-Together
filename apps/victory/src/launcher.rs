@@ -281,6 +281,15 @@ fn home() -> Result<PathBuf> {
     Ok(PathBuf::from(local).join("revictory"))
 }
 
+/// The game's data folder (its saves are in it), as a run started from here
+/// sees it: `VICTORY_DATA_DIR`, the `victory.toml` beside this program, or
+/// the default.
+pub(super) fn data_dir() -> PathBuf {
+    victory_core::Config::load_in(&here()).map(|c| c.data_dir).unwrap_or_else(|_| {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("revictory").join("data")
+    })
+}
+
 /// The folder this executable is in.
 fn here() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()

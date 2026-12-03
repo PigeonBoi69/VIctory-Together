@@ -41,7 +41,7 @@
 //! [`queue_point`]): whoever calls it has them.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use victory_gpu::overlay::feed::{self, Cheat, Outcome};
@@ -83,6 +83,10 @@ const REPAIR_PART: usize = 0x3d2_e580;
 const NEXT_WEATHER: usize = 0x237_20a0;
 const WEATHER_FROM: usize = 0xab4_6190;
 const WEATHER_TO: usize = 0xab4_6194;
+/// The weather types' list: its count (the first dword) is what "next weather" divides
+/// by (`div dword [rip+...]` at +0x31 of it, the same address it loads into r11); 0 while
+/// the game loads, when stepping would divide by zero (seen 2026-12-03).
+const WEATHER_TYPES: usize = 0xab4_5e80;
 /// `+0x30139e0(hours, minutes, seconds)`: the clock moved on to that time
 /// (a day later when it is earlier than now), then set (`+0x1ab9b20`, its
 /// thunk `+0x3013920`). Scripts reach it through `+0x3cde620`.
@@ -131,6 +135,12 @@ const PULL_RANGE_M: f32 = 30.0;
 const PULL_EVERY_MS: u64 = 100;
 /// The closure capture of a pull's re-placement (no cheat's code).
 const PULL_TICK: u32 = 0xffff_fffd;
+/// The closure capture of the multiplayer world sync's turn ([`world_tick`]).
+const WORLD_TICK: u32 = 0xffff_fffc;
+/// The closure capture of the multiplayer car sync's turn ([`car_tick`]).
+const CAR_TICK: u32 = 0xffff_fffb;
+const CAR_EVERY_MS: u64 = 40;
+const WORLD_EVERY_MS: u64 = 250;
 
 /// `+0x24a6520(model index, &position, &request) -> ped`: the game's complete ped spawn (what its
 /// player creation calls): it makes the ped's "intelligence" object from its own pool, calls
@@ -172,6 +182,12 @@ const SPAWN_VEHICLE: usize = 0x301_1d30;
 /// at `+0x76d5cd0`): the model index (low 22 bits; all ones: none) and the
 /// model's info (`+0x4e929d0`), or null.
 const MODEL_LOOKUP: usize = 0x0b_f810;
+/// `+0x3b25440(&request, model index)`: asks for a model to be loaded (the request is a 16-bit
+/// handle the caller keeps); `+0x51e7ff0(&request)`: whether it is loaded now (what the
+/// spawner's `+0x3b254c0` jumps to); `+0x52d56f0(&request)`: lets it go.
+const MODEL_REQUEST: usize = 0x3b2_5440;
+const MODEL_REQUEST_READY: usize = 0x51e_7ff0;
+const MODEL_REQUEST_RELEASE: usize = 0x52d_56f0;
 /// A model index that names no model.
 const NO_MODEL: u32 = 0x3f_ffff;
 /// `[+0xabbe8c8]`: the pool the spawner checks: it spawns only while +0xc
@@ -248,7 +264,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 55] = [
+const CHECKS: [Check; 58] = [
     // Its first instructions, with the TLS index and the per-thread queues
     // (TLS slot 0 + 0x1400).
     Check {
@@ -410,6 +426,24 @@ const CHECKS: [Check; 55] = [
     Check { what: "model loaded", at: MODEL_LOADED, hex: "4157415641554154565755534883ec2889cd81e5ffff3f0081fdffff3f000f842f010000488b3d5d615e02e8c09e0dfb" },
     Check { what: "variation ready", at: VARIATION_READY, hex: "41565657534883ec3889c8f7d0a9ffff3f00743d4489c64889d789cbe88fb4be0484c0742c4c8d74242c89da4989f841" },
     Check { what: "variation request", at: VARIATION_REQUEST, hex: "4156565755534883ec708954244866c70100008951044889ce498b0048894108418b400889411031c088411444884915" },
+    // The model request the cheat spawner makes and drops at once (so the model never loads
+    // there); the multiplayer car sync holds one until it is loaded (read from the running
+    // game with the code probe, 2026-12-03).
+    Check {
+        what: "model request",
+        at: MODEL_REQUEST,
+        hex: "564883ec60895424484889cef7d266c7010000f7c2ffff3f00744d488d442450c5f857c04c8d4c244c4c8d057c62fc06",
+    },
+    Check {
+        what: "model request ready",
+        at: MODEL_REQUEST_READY,
+        hex: "564883ec204889cee8e300120084c0740d4889f14883c4205ee99201000031c04883c4205ec3",
+    },
+    Check {
+        what: "model request release",
+        at: MODEL_REQUEST_RELEASE,
+        hex: "564883ec200fb701a9ff3f000075064883c4205ec34889cee8c3a320fb66c7060000ebeb",
+    },
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -505,6 +539,9 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
     verify_with(base, spawn_test_on())
 }
 
+/// The checks whose code differed at the start (set once by [`verify_with`]).
+static DIFFERED: OnceLock<Vec<&'static str>> = OnceLock::new();
+
 /// [`verify`], with the experimental ped spawn switched on or off as given.
 fn verify_with(base: usize, spawn_test: bool) -> Vec<(Cheat, Result<(), String>)> {
     let mut differ: Vec<&str> = Vec::new();
@@ -526,6 +563,7 @@ fn verify_with(base: usize, spawn_test: bool) -> Vec<(Cheat, Result<(), String>)
             differ.push(c.what);
         }
     }
+    let _ = DIFFERED.set(differ.clone());
     Cheat::ALL
         .iter()
         .map(|&cheat| {
@@ -643,7 +681,7 @@ fn thread_point() {
 pub(crate) fn update_point() {
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
-        && (feed::cheats_pending() || GOD.load(Relaxed) || PULL_PED.load(Relaxed) != 0 || PUPPET_COUNT.load(Relaxed) != 0 || !feed::cheats_enabled())
+        && (feed::cheats_pending() || GOD.load(Relaxed) || PULL_PED.load(Relaxed) != 0 || PUPPET_COUNT.load(Relaxed) != 0 || WORLD_ON.load(Relaxed) || CARS_ON.load(Relaxed) || !feed::cheats_enabled())
     {
         point(true);
     }
@@ -689,7 +727,7 @@ fn point(on_update: bool) {
     if !feed::cheats_enabled() {
         feed::drop_cheat_requests("Not made: the Cheats tab was turned off.");
         if PULL_PED.swap(0, Relaxed) != 0 {
-            feed::set_cheat_ticking(GOD.load(Relaxed));
+            set_ticking(GOD.load(Relaxed));
             tracing::info!("title cheats: the pulled pedestrian is let go (the Cheats tab was turned off)");
         }
         if GOD.swap(false, Relaxed) {
@@ -709,7 +747,9 @@ fn point(on_update: bool) {
     let god_due = GOD.load(Relaxed) && god_due();
     let pull_due = (PULL_PED.load(Relaxed) != 0 || PUPPET_COUNT.load(Relaxed) != 0)
         && millis_since_start().saturating_sub(PULL_LAST.load(Relaxed)) >= PULL_EVERY_MS;
-    if !feed::cheats_pending() && !god_due && !pull_due {
+    let world_due = WORLD_ON.load(Relaxed) && millis_since_start().saturating_sub(WORLD_LAST.load(Relaxed)) >= WORLD_EVERY_MS;
+    let car_due = CARS_ON.load(Relaxed) && millis_since_start().saturating_sub(CAR_LAST.load(Relaxed)) >= CAR_EVERY_MS;
+    if !feed::cheats_pending() && !god_due && !pull_due && !world_due && !car_due {
         return;
     }
     let has_queues = thread_has_queues();
@@ -753,6 +793,469 @@ fn point(on_update: bool) {
         PULL_LAST.store(millis_since_start(), Relaxed);
         hand(PULL_TICK);
     }
+    if world_due {
+        WORLD_LAST.store(millis_since_start(), Relaxed);
+        hand(WORLD_TICK);
+    }
+    if car_due {
+        CAR_LAST.store(millis_since_start(), Relaxed);
+        hand(CAR_TICK);
+    }
+}
+
+// ---- The multiplayer car sync: a remote driver's car, of the same model, kept where they are ----
+
+static CARS_ON: AtomicBool = AtomicBool::new(false);
+static CAR_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// A remote player driving: their car's model and where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CarTarget {
+    pub player: u8,
+    pub hash: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub pitch: f32,
+    pub roll: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RemoteCar {
+    target: CarTarget,
+    /// The game's vehicle that stands for it (0: none yet), its id and class word.
+    vehicle: usize,
+    id: u32,
+    class: u64,
+    /// When the spawner was last asked for it, and how often.
+    asked_ms: u64,
+    asks: u32,
+    /// Our model request (a handle the game writes; boxed so its address stays), 0: none,
+    /// and since when it waits.
+    request: usize,
+    request_ms: u64,
+    /// The spawner was asked (the game makes the vehicle some frames later, through a
+    /// callback): since when, the model's info a new vehicle of it has at +0x20, and the
+    /// vehicles that were there before.
+    pending_ms: u64,
+    info: usize,
+    /// (slot, id): a slot the game reuses (it keeps one cheat vehicle) gets a new id.
+    before: Vec<(usize, u32)>,
+}
+
+/// The held request's handle for the game (zeroed, at a fixed address).
+fn new_request() -> usize {
+    Box::into_raw(Box::new([0u64; 2])) as usize
+}
+
+fn drop_request(base: usize, request: usize) {
+    if request == 0 {
+        return;
+    }
+    type Release = unsafe extern "system" fn(usize);
+    // SAFETY: the game's request release (compared at load) on a request of ours.
+    unsafe { game::<Release>(base, MODEL_REQUEST_RELEASE)(request) };
+    // SAFETY: made by `new_request`, released above, used no more.
+    drop(unsafe { Box::from_raw(request as *mut [u64; 2]) });
+}
+
+fn model_checks_ok() -> bool {
+    DIFFERED.get().is_some_and(|d| !["model request", "model request ready", "model request release"].iter().any(|w| d.contains(w)))
+}
+
+static CAR_TARGETS: std::sync::Mutex<Vec<CarTarget>> = std::sync::Mutex::new(Vec::new());
+static CARS: std::sync::Mutex<Vec<RemoteCar>> = std::sync::Mutex::new(Vec::new());
+
+/// The remote drivers to show a car for (the multiplayer thread, every read).
+pub(crate) fn set_remote_cars(targets: Vec<CarTarget>) {
+    if !puppets_allowed() {
+        return;
+    }
+    let on = !targets.is_empty();
+    *CAR_TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = targets;
+    if on && !CARS_ON.swap(true, Relaxed) {
+        feed::set_cheat_ticking(true);
+    }
+}
+
+/// Where a model's info holds its 64-bit hash (found once from the cheat vehicles' models).
+static VEHICLE_HASH_AT: OnceLock<Option<usize>> = OnceLock::new();
+
+/// A vehicle's model hash: its model info (`+0x20`, as a ped's) at the offset found.
+pub(crate) fn vehicle_model_hash(vehicle: usize) -> Option<u64> {
+    let at = (*VEHICLE_HASH_AT.get()?)?;
+    let info = peek(vehicle + 0x20, 8)? as usize;
+    peek(info + at, 8).filter(|h| *h != 0)
+}
+
+/// Finds [`VEHICLE_HASH_AT`]: the offset in each cheat vehicle's model info that holds its
+/// hash (on the game's update: the lookup is the game's).
+fn find_vehicle_hash_at(base: usize) -> Option<usize> {
+    if !cheat_allowed(Cheat::SpawnVehicle(0)) {
+        return None;
+    }
+    type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
+    let mut found: Vec<Option<usize>> = Vec::new();
+    for v in VEHICLES {
+        let mut index = NO_MODEL;
+        // SAFETY: the model registry's lookup (compared at load), as the spawner calls it.
+        let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(v.hash, &mut index, 0) };
+        if info == 0 {
+            continue;
+        }
+        let bytes = read(info, 0x400).unwrap_or_default();
+        let at = (0..bytes.len().saturating_sub(7)).step_by(8).find(|&o| bytes[o..o + 8] == v.hash.to_le_bytes());
+        tracing::info!(cheat = v.number, hash = format_args!("{:#018x}", v.hash), info = format_args!("{info:#x}"), at = ?at.map(|a| format!("{a:#x}")), "multiplayer: where a vehicle model's info holds its hash");
+        found.push(at);
+    }
+    let first = found.iter().flatten().next().copied();
+    (first.is_some() && found.iter().flatten().all(|a| Some(*a) == first)).then_some(first).flatten()
+}
+
+/// The live vehicles of the spawner's pool (`[+0xabbe8c8]`, laid out as the ped pool): those
+/// whose class word, model info and id are set.
+fn live_vehicles(base: usize) -> Vec<(usize, u32, u64)> {
+    let Some(pool) = peek(base + SPAWN_POOL, 8).map(|p| p as usize) else { return Vec::new() };
+    let (Some(storage), Some(elem), Some(capacity)) = (peek(pool, 8), peek(pool + 8, 4), peek(pool + 0xc, 4)) else { return Vec::new() };
+    let (storage, elem, capacity) = (storage as usize, elem as usize, capacity as usize);
+    if storage == 0 || elem == 0 || elem > 0x10000 || capacity == 0 || capacity > 100_000 {
+        return Vec::new();
+    }
+    (0..capacity)
+        .filter_map(|i| {
+            let v = storage + i * elem;
+            let class = peek(v, 8).filter(|c| *c > 0x10000)?;
+            peek(v + 0x20, 8).filter(|m| *m != 0)?;
+            let id = peek(v + ENTITY_ID, 4).filter(|id| *id != 0)? as u32;
+            Some((v, id, class))
+        })
+        .collect()
+}
+
+/// The rows of a body facing `heading` with its nose `pitch` up and rolled `roll` right.
+fn rows_for(heading: f32, pitch: f32, roll: f32) -> [[f32; 3]; 3] {
+    let (sh, ch) = heading.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let fwd = [cp * ch, cp * sh, sp];
+    let right0 = [sh, -ch, 0.0];
+    let up0 = [right0[1] * fwd[2] - right0[2] * fwd[1], right0[2] * fwd[0] - right0[0] * fwd[2], right0[0] * fwd[1] - right0[1] * fwd[0]];
+    let (sr, cr) = roll.sin_cos();
+    let right = [0, 1, 2].map(|i| right0[i] * cr - up0[i] * sr);
+    let up = [0, 1, 2].map(|i| up0[i] * cr + right0[i] * sr);
+    [right, fwd, up]
+}
+
+/// On the game's update: each remote driver's car made (the game's own cheat spawner, with
+/// their model) and put where they are, turned as their car is.
+fn car_tick(base: usize) {
+    let player = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if player == 0 || !cheat_allowed(Cheat::SpawnVehicle(0)) || !cheat_allowed(Cheat::PullPed) {
+        return;
+    }
+    let targets = CAR_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut cars = CARS.lock().unwrap_or_else(|e| e.into_inner());
+    cars.retain(|c| {
+        let keep = targets.iter().any(|t| t.player == c.target.player && t.hash == c.target.hash);
+        if !keep {
+            drop_request(base, c.request);
+        }
+        keep
+    });
+    for t in &targets {
+        match cars.iter_mut().find(|c| c.target.player == t.player) {
+            Some(c) => c.target = *t,
+            None => cars.push(RemoteCar {
+                target: *t,
+                vehicle: 0,
+                id: 0,
+                class: 0,
+                asked_ms: 0,
+                asks: 0,
+                request: 0,
+                request_ms: 0,
+                pending_ms: 0,
+                info: 0,
+                before: Vec::new(),
+            }),
+        }
+    }
+    if cars.is_empty() {
+        if targets.is_empty() {
+            CARS_ON.store(false, Relaxed);
+            set_ticking(PUPPET_COUNT.load(Relaxed) != 0 || GOD.load(Relaxed) || PULL_PED.load(Relaxed) != 0);
+        }
+        return;
+    }
+    let now = millis_since_start();
+    let theirs: Vec<usize> = cars.iter().map(|c| c.vehicle).filter(|v| *v != 0).collect();
+    for c in cars.iter_mut() {
+        // Gone (the game removed it, or reused its slot): another one is made.
+        if c.vehicle != 0 && (peek(c.vehicle, 8) != Some(c.class) || peek(c.vehicle + ENTITY_ID, 4) != Some(u64::from(c.id))) {
+            tracing::info!(player = c.target.player, "multiplayer: a remote player's car went; another is made");
+            c.vehicle = 0;
+        }
+        // Asked: the new vehicle of the model, when the game has made it (up to 5 s).
+        if c.vehicle == 0 && c.pending_ms != 0 {
+            let taken: Vec<usize> = theirs.clone();
+            let made = live_vehicles(base)
+                .into_iter()
+                .find(|v| !c.before.contains(&(v.0, v.1)) && !taken.contains(&v.0) && peek(v.0 + 0x20, 8) == Some(c.info as u64));
+            if let Some((v, id, class)) = made {
+                (c.vehicle, c.id, c.class) = (v, id, class);
+                c.pending_ms = 0;
+                c.before.clear();
+                drop_request(base, c.request);
+                c.request = 0;
+                tracing::info!(player = c.target.player, hash = format_args!("{:#018x}", c.target.hash), asks = c.asks, vehicle = format_args!("{v:#x}"), "multiplayer: a car was made for a remote driver");
+            } else if now.saturating_sub(c.pending_ms) > 5000 {
+                tracing::info!(player = c.target.player, asks = c.asks, "multiplayer: the game made no car in 5 s; asking again");
+                c.pending_ms = 0;
+                c.before.clear();
+            }
+            continue;
+        }
+        if c.vehicle == 0 {
+            if c.asks >= 30 || peek(base + SPAWN_BLOCKED, 1).unwrap_or(0) != 0 || !model_checks_ok() {
+                continue;
+            }
+            if spawn_pool_free(base).is_some_and(|free| free <= 4) {
+                continue;
+            }
+            // The model first: our own request held until the game has loaded it (the
+            // spawner asks and lets go at once, so by itself it never gets a model in).
+            if c.request == 0 {
+                type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
+                let mut index = NO_MODEL;
+                // SAFETY: the model registry's lookup (compared at load), as the spawner calls it.
+                c.info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(c.target.hash, &mut index, 0) };
+                if index & NO_MODEL == NO_MODEL {
+                    if c.asks == 0 {
+                        tracing::info!(player = c.target.player, hash = format_args!("{:#018x}", c.target.hash), "multiplayer: a remote driver's car model is not one this game has; no car");
+                    }
+                    c.asks = 30;
+                    continue;
+                }
+                c.request = new_request();
+                c.request_ms = now;
+                type Request = unsafe extern "system" fn(usize, u32);
+                // SAFETY: the game's model request (compared at load) into a handle of ours.
+                unsafe { game::<Request>(base, MODEL_REQUEST)(c.request, index & NO_MODEL) };
+            }
+            type Ready = unsafe extern "system" fn(usize) -> u8;
+            // SAFETY: the game's "is it loaded" on our held request (compared at load).
+            let ready = unsafe { game::<Ready>(base, MODEL_REQUEST_READY)(c.request) } & 1 != 0;
+            if !ready {
+                if now.saturating_sub(c.request_ms) > 20_000 {
+                    tracing::info!(player = c.target.player, hash = format_args!("{:#018x}", c.target.hash), "multiplayer: a remote driver's car model did not load in 20 s; asked again");
+                    drop_request(base, c.request);
+                    c.request = 0;
+                    c.asks += 10;
+                }
+                continue;
+            }
+            if now.saturating_sub(c.asked_ms) < 500 {
+                continue;
+            }
+            c.asked_ms = now;
+            c.asks += 1;
+            let before = live_vehicles(base);
+            let free_before = spawn_pool_free(base);
+            type Spawn = unsafe extern "system" fn(u64);
+            // SAFETY: the game's cheat spawner (compared at load) with a model hash, as its cheats
+            // call it, on the game's update with a player; the first calls ask for the model.
+            unsafe { game::<Spawn>(base, SPAWN_VEHICLE)(c.target.hash) };
+            c.pending_ms = now;
+            c.before = before.iter().map(|b| (b.0, b.1)).collect();
+            if c.asks <= 3 || c.asks % 10 == 0 {
+                tracing::info!(
+                    player = c.target.player,
+                    hash = format_args!("{:#018x}", c.target.hash),
+                    asks = c.asks,
+                    free_before = ?free_before,
+                    free_after = ?spawn_pool_free(base),
+                    live_before = before.len(),
+                    live_after = live_vehicles(base).len(),
+                    pool = ?peek(base + SPAWN_POOL, 8).map(|p| format!("{p:#x}")),
+                    "multiplayer: asked the game for a remote driver's car (its model may be loading)"
+                );
+            }
+            continue;
+        }
+        let t = c.target;
+        let position = [t.pos[0], t.pos[1], t.pos[2], 0.0f32];
+        type Put = unsafe extern "system" fn(usize, *const [f32; 4], u8, u8, u8);
+        // SAFETY: the game's placement (compared at load), as for the puppets, on a live vehicle
+        // of the game's (checked above), on the game's update.
+        unsafe { game::<Put>(base, PUT_PED)(c.vehicle, &position, 1, 1, 0) };
+        for (row, v) in rows_for(t.heading, t.pitch, t.roll).iter().enumerate() {
+            for (i, x) in v.iter().enumerate() {
+                // SAFETY: the live vehicle's matrix rows (+0x40 right, +0x50 forward, +0x60 up).
+                unsafe { ((c.vehicle + 0x40 + row * 0x10 + i * 4) as *mut f32).write_volatile(*x) };
+            }
+        }
+    }
+}
+
+// ---- The multiplayer world sync: the clock, the weather and the wanted level ----
+
+/// The session runs ([`world_sync`] was called): the world tick is due every [`WORLD_EVERY_MS`].
+static WORLD_ON: AtomicBool = AtomicBool::new(false);
+static WORLD_LAST: AtomicU64 = AtomicU64::new(0);
+/// The local player's wanted level as the last world tick read it (-1: not read).
+static LOCAL_WANTED: AtomicI32 = AtomicI32::new(-1);
+
+/// What the session asks of this game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorldWant {
+    /// The session's clock (seconds into the day): this game's is moved to it when it is
+    /// more than [`CLOCK_SLACK_S`] off.
+    pub clock_s: Option<u32>,
+    /// The session's weather (from, to): this game's is stepped to the same `to`.
+    pub weather: Option<[u8; 2]>,
+    /// A wanted level the local player is raised to when lower (0: none).
+    pub wanted_at_least: u8,
+}
+
+static WORLD_WANT: std::sync::Mutex<WorldWant> = std::sync::Mutex::new(WorldWant { clock_s: None, weather: None, wanted_at_least: 0 });
+/// Game seconds the clock may be off before it is moved (the game's minute is about two real seconds).
+const CLOCK_SLACK_S: i64 = 240;
+
+/// Hands the session's wishes to the game's update (the multiplayer thread, every read).
+pub(crate) fn world_sync(want: WorldWant) {
+    *WORLD_WANT.lock().unwrap_or_else(|e| e.into_inner()) = want;
+    if !WORLD_ON.swap(true, Relaxed) {
+        feed::set_cheat_ticking(true);
+    }
+}
+
+/// The local player's wanted level, as the world tick last read it.
+pub(crate) fn local_wanted() -> Option<u8> {
+    u8::try_from(LOCAL_WANTED.load(Relaxed)).ok()
+}
+
+/// The game's clock (seconds into the day), read from its globals.
+pub(crate) fn clock_now(base: usize) -> Option<u32> {
+    let (h, m, s) = (peek(base + CLOCK_TIME, 4)? as u32, peek(base + CLOCK_TIME + 4, 4)? as u32, peek(base + CLOCK_TIME + 8, 4)? as u32);
+    (h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
+}
+
+/// The game's weather forecast: the types "next weather" steps through (the byte list at
+/// +0xa4 of [`WEATHER_TYPES`], its count the first dword; as that function reads them).
+fn weather_cycle(base: usize) -> Option<Vec<u8>> {
+    let count = peek(base + WEATHER_TYPES, 4)? as usize;
+    if count == 0 || count > 256 {
+        return None;
+    }
+    read(base + WEATHER_TYPES + 0xa4, count)
+}
+
+/// The weather types blended from and to.
+pub(crate) fn weather_now(base: usize) -> Option<[u8; 2]> {
+    let (from, to) = (peek(base + WEATHER_FROM, 4)?, peek(base + WEATHER_TO, 4)?);
+    (from < 255 && to < 255).then_some([from as u8, to as u8])
+}
+
+/// The cheats' "a tick is due" flag, kept on while the multiplayer world sync runs.
+fn set_ticking(on: bool) {
+    feed::set_cheat_ticking(on || WORLD_ON.load(Relaxed));
+}
+
+fn cheat_allowed(kind: Cheat) -> bool {
+    ALLOWED.get().is_some_and(|a| a.iter().any(|(c, r)| *c == kind && r.is_ok()))
+}
+
+/// The world tick's memory: what was last asked, so each change is acted on (and said) once.
+#[derive(Default)]
+struct WorldDone {
+    clock_at_ms: u64,
+    weather_target: Option<u8>,
+    weather_steps: u32,
+    /// The session's weather was reached once: left to the game until it asks another.
+    weather_reached: bool,
+    wanted_at_ms: u64,
+}
+
+/// On the game's update: the local wanted level read; the clock, the weather and the
+/// wanted level brought to what the session asks.
+fn world_tick(base: usize) {
+    static DONE: std::sync::Mutex<WorldDone> =
+        std::sync::Mutex::new(WorldDone { clock_at_ms: 0, weather_target: None, weather_steps: 0, weather_reached: false, wanted_at_ms: 0 });
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let want = *WORLD_WANT.lock().unwrap_or_else(|e| e.into_inner());
+    let now_ms = millis_since_start();
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if ped != 0 && VEHICLE_HASH_AT.get().is_none() {
+        let _ = VEHICLE_HASH_AT.set(find_vehicle_hash_at(base));
+    }
+    let wanted = if ped != 0 && cheat_allowed(Cheat::WantedUp) { wanted_level(base, ped) } else { None };
+    let was = LOCAL_WANTED.swap(wanted.unwrap_or(-1), Relaxed);
+    if was != wanted.unwrap_or(-1) {
+        tracing::info!(was, now = ?wanted, "multiplayer: the local wanted level changed");
+    }
+    // The clock: moved when it is off by more than the slack, at most every 5 s.
+    if let (Some(target), Some(now)) = (want.clock_s, clock_now(base))
+        && cheat_allowed(Cheat::SetHour(0))
+        && now_ms.saturating_sub(done.clock_at_ms) >= 5000
+    {
+        let off = (i64::from(target) - i64::from(now) + 86_400 + 43_200).rem_euclid(86_400) - 43_200;
+        if off.abs() > CLOCK_SLACK_S {
+            done.clock_at_ms = now_ms;
+            type Advance = unsafe extern "system" fn(u32, u32, u32);
+            // SAFETY: the game's own clock function (its bytes compared at load), as the
+            // hour cheat calls it, on the game's update.
+            unsafe { game::<Advance>(base, ADVANCE_CLOCK)(target / 3600, target / 60 % 60, target % 60) };
+            tracing::info!(
+                was = format_args!("{:02}:{:02}", now / 3600, now / 60 % 60),
+                session = format_args!("{:02}:{:02}", target / 3600, target / 60 % 60),
+                now = ?clock_now(base).map(|c| format!("{:02}:{:02}", c / 3600, c / 60 % 60)),
+                "multiplayer: the clock was set to the session's"
+            );
+        }
+    }
+    // The weather: the game's own "next weather" stepped (once a tick) until it goes to
+    // the session's; given up after 24 steps for a weather it never reaches.
+    if let (Some([_, to]), Some([_, now_to]), Some(cycle)) = (want.weather, weather_now(base), weather_cycle(base))
+        && cheat_allowed(Cheat::NextWeather)
+    {
+        if done.weather_target != Some(to) {
+            done.weather_target = Some(to);
+            done.weather_steps = 0;
+            done.weather_reached = now_to == to;
+            if !cycle.contains(&to) && now_to != to {
+                tracing::info!(to, ?cycle, "multiplayer: the session's weather is not in this game's forecast; left as it is");
+            }
+        }
+        // (Only toward a weather the forecast has: stepping goes round it, so at most its length.)
+        let limit = cycle.len() as u32 + 1;
+        // (Once reached it is left alone: the game moves its forecast on by itself, and
+        // stepping again would fight it, the weather flickering.)
+        if now_to != to && !done.weather_reached && cycle.contains(&to) && done.weather_steps < limit {
+            done.weather_steps += 1;
+            type Step = unsafe extern "system" fn();
+            // SAFETY: the game's own weather step (compared at load), as its cheat calls it.
+            unsafe { game::<Step>(base, NEXT_WEATHER)() };
+            let after = weather_now(base);
+            if after.is_some_and(|w| w[1] == to) {
+                done.weather_reached = true;
+                tracing::info!(to, steps = done.weather_steps, "multiplayer: the weather was set to the session's");
+            } else if done.weather_steps == limit {
+                tracing::info!(to, now = ?after, "multiplayer: the session's weather was not reached by stepping; left as it is");
+            }
+        }
+    }
+    // The wanted level: raised to a nearby player's (shared wanted), at most every 3 s.
+    if let Some(level) = wanted
+        && ped != 0
+        && i32::from(want.wanted_at_least) > level
+        && cheat_allowed(Cheat::ClearWanted)
+        && now_ms.saturating_sub(done.wanted_at_ms) >= 3000
+    {
+        done.wanted_at_ms = now_ms;
+        type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+        // SAFETY: the game's own set-wanted function (compared at load), as its clear
+        // cheat calls it, with a level instead of 0.
+        unsafe { game::<SetWanted>(base, SET_WANTED)(ped, i32::from(want.wanted_at_least), 1, 1, 1) };
+        tracing::info!(was = level, asked = want.wanted_at_least, now = ?wanted_level(base, ped), "multiplayer: wanted level shared from a nearby player");
+    }
 }
 
 /// Whether god mode is on (what the game's update refills for).
@@ -776,7 +1279,7 @@ fn god_due() -> bool {
 /// God mode on or off, for the menu and the title's calls into ours.
 fn god_mode_set(on: bool) {
     feed::set_god_mode(on);
-    feed::set_cheat_ticking(on || PULL_PED.load(Relaxed) != 0 || PUPPET_COUNT.load(Relaxed) != 0);
+    set_ticking(on || PULL_PED.load(Relaxed) != 0 || PUPPET_COUNT.load(Relaxed) != 0);
 }
 
 /// A closure as the game's task queue takes it: the capture, the function
@@ -819,6 +1322,16 @@ extern "system" fn run(code: *const u32) {
     if code == PULL_TICK {
         // (A panic must not unwind into the game's code.)
         let _ = std::panic::catch_unwind(|| pull_tick(base));
+        return;
+    }
+    if code == CAR_TICK {
+        // (A panic must not unwind into the game's code.)
+        let _ = std::panic::catch_unwind(|| car_tick(base));
+        return;
+    }
+    if code == WORLD_TICK {
+        // (A panic must not unwind into the game's code.)
+        let _ = std::panic::catch_unwind(|| world_tick(base));
         return;
     }
     if code == GOD_TICK {
@@ -1887,7 +2400,7 @@ pub(crate) fn find_swapped() {
             PULL_ID.store(id_of(ped), Relaxed);
             PULL_LAST.store(0, Relaxed);
             PULL_PED.store(ped, Relaxed);
-            feed::set_cheat_ticking(true);
+            set_ticking(true);
             tracing::info!(ped = format_args!("{ped:#x}"), x = to[0], y = to[1], z = to[2], "title cheats: the swapped ped is kept next to the player (the pull's placement)");
         }
     }
@@ -2449,7 +2962,7 @@ pub(crate) fn set_puppets(targets: Vec<(u8, [f32; 3], f32, f32)>) {
         }
     }
     PUPPET_COUNT.store(puppets.len(), Relaxed);
-    feed::set_cheat_ticking(!puppets.is_empty() || GOD.load(Relaxed) || PULL_PED.load(Relaxed) != 0);
+    set_ticking(!puppets.is_empty() || GOD.load(Relaxed) || PULL_PED.load(Relaxed) != 0);
 }
 
 /// Whether a pedestrian of the game's stands for this player now.
@@ -2618,7 +3131,7 @@ fn pull_target(player: usize) -> Option<[f32; 3]> {
 /// again, let it go.
 fn pull_ped(base: usize, player: usize) -> Result<String, String> {
     if PULL_PED.swap(0, Relaxed) != 0 {
-        feed::set_cheat_ticking(GOD.load(Relaxed));
+        set_ticking(GOD.load(Relaxed));
         return Ok("Let go: the pedestrian is the game's again.".to_owned());
     }
     let (pos, _) = player_world(player).ok_or("the player's position cannot be read")?;
@@ -2631,7 +3144,7 @@ fn pull_ped(base: usize, player: usize) -> Result<String, String> {
     PULL_ID.store(id, Relaxed);
     PULL_LAST.store(millis_since_start(), Relaxed);
     PULL_PED.store(ped, Relaxed);
-    feed::set_cheat_ticking(true);
+    set_ticking(true);
     let now = player_world(ped).map(|(p, _)| ((p[0] - target[0]).powi(2) + (p[1] - target[1]).powi(2)).sqrt());
     Ok(format!(
         "Moved the pedestrian {was:.0} m away (id {id}) to {TEST_PED_AHEAD:.0} m in front of you ({} off the target) and keeping it at that spot; press again to let go.",
@@ -2654,7 +3167,7 @@ fn pull_single_tick(base: usize) {
     let player = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
     let stop = |why: &str| {
         PULL_PED.store(0, Relaxed);
-        feed::set_cheat_ticking(GOD.load(Relaxed));
+        set_ticking(GOD.load(Relaxed));
         tracing::info!(why, "title cheats: the pulled pedestrian is let go");
         feed::cheat_outcome(Cheat::PullPed, Outcome::Refused, format!("Let go: {why}"));
     };

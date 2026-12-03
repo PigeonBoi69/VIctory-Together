@@ -972,12 +972,14 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
         });
 }
 
-/// The multiplayer player list in the upper right corner: a title with the
+/// The multiplayer player list at the right, below the game's own wanted stars and
+/// cash (a fifth of the way down; at the very top it hid the stars): a title with the
 /// session's state, then each other player's name and, at the right,
 /// distance and ping.
 pub(crate) fn player_list(ctx: &egui::Context, state: &str, rows: &[super::feed::PlayerRow]) {
+    let below_hud = (ctx.content_rect().height() * 0.2).max(16.0);
     egui::Area::new(egui::Id::new("victory player list"))
-        .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
+        .anchor(Align2::RIGHT_TOP, vec2(-16.0, below_hud))
         .interactable(false)
         .order(egui::Order::Background)
         .show(ctx, |ui| {

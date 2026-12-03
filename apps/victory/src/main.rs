@@ -11,6 +11,7 @@ mod launcher;
 mod replay;
 mod rpf_scan;
 mod run;
+mod savepack;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -245,6 +246,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if std::env::args_os().len() <= 1 {
         return launcher::run();
+    }
+    // Save packs (backups, or a save to share): `victory saves ...`.
+    if std::env::args().nth(1).as_deref() == Some("saves") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return savepack::cli(&args);
     }
     // The launcher's PLAY without its window (for the Linux launcher).
     #[cfg(windows)]

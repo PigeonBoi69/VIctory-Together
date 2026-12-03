@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use victory_gpu::overlay::feed::{self, CameraBasis, MarkerPlayer, PlayerRow};
-use victory_mp::proto::flags;
+use victory_mp::proto::{self, flags, motion};
 use victory_mp::{Config, Event, Impair, Role, Session, Snapshot};
 
 const PLAYER_PED: usize = 0xab5_6e38;
@@ -240,11 +240,18 @@ fn run(base: usize, cfg: &Config) {
     let mut test_dumped: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut local: Option<Pose> = None;
     let mut reads = 0u64;
+    // Since when the player has been read without a break: the world is loaded.
+    let mut in_world_since: Option<Instant> = None;
     loop {
         std::thread::sleep(READ_EVERY);
         let ped = pointer(base + PLAYER_PED);
-        if let Some(p) = read(ped, READ_BYTES).and_then(|b| pose(&b)) {
+        let read_now = read(ped, READ_BYTES).and_then(|b| pose(&b));
+        if read_now.is_none() {
+            in_world_since = None;
+        }
+        if let Some(p) = read_now {
             local = Some(p);
+            in_world_since.get_or_insert_with(Instant::now);
             let now = Instant::now();
             // Speed from where the ped was last time (the game's own value is not known).
             let speed = previous.map_or(0.0, |(t, was)| {
@@ -252,14 +259,30 @@ fn run(base: usize, cfg: &Config) {
                 (distance(p.pos, was) / dt).min(300.0)
             });
             previous = Some((now, p.pos));
-            let driving = pointer(base + PLAYER_VEHICLE) != 0;
+            let vehicle = pointer(base + PLAYER_VEHICLE);
+            let driving = vehicle != 0;
+            // Driving: the car's own place, heading, tilt and model.
+            let car = driving.then(|| read(vehicle, READ_BYTES)).flatten().and_then(|b| Some((pose(&b)?, tilt(&b)?)));
+            let (at, heading, pitch, roll) = match car {
+                Some((c, (pitch, roll))) => (c.pos, c.heading, pitch, roll),
+                None => (p.pos, p.heading, 0.0, 0.0),
+            };
+            let model = if driving { crate::title_cheats::vehicle_model_hash(vehicle).unwrap_or(0) } else { 0 };
+            if driving && model != 0 && !SAID_CAR.swap(true, Relaxed) {
+                tracing::info!(model = format_args!("{model:#018x}"), pitch, roll, "multiplayer: driving: the car's model and tilt are sent (first time)");
+            }
             session.set_local(Snapshot {
-                t_ms: 0,
-                pos: p.pos,
-                heading: p.heading,
-                speed,
+                vehicle: model,
+                pitch,
+                roll,
                 flags: if driving { flags::IN_VEHICLE | flags::DRIVER } else { 0 },
-                vehicle: 0,
+                wanted: crate::title_cheats::local_wanted().unwrap_or(0),
+                motion: motion_of(speed, driving),
+                clock_s: crate::title_cheats::clock_now(base).unwrap_or(proto::NO_CLOCK),
+                weather: crate::title_cheats::weather_now(base).unwrap_or([255, 255]),
+                heading,
+                speed,
+                ..Snapshot::at(0, at)
             });
             reads += 1;
             if reads == 1 {
@@ -306,17 +329,32 @@ fn run(base: usize, cfg: &Config) {
                 });
             }
         }
+        // The session's world: the clock and the weather of its first player (the host
+        // when it plays; with a dedicated server the lowest id), and the wanted level of
+        // any player near enough to share it (VICTORY_MP_SHARED_WANTED=0: not shared).
+        // (Only once the player has been in the world a while: the game's clock and
+        // weather functions are not ready while it loads.)
+        if world_sync_on() && in_world_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
+            crate::title_cheats::world_sync(world_want(&session, local));
+        }
         // A real pedestrian of the game's for each player near enough to be in the streamed
         // world (VICTORY_MP_PUPPETS=1): the cheats' tick on the game's update puts it at the
         // position given here.
-        crate::title_cheats::set_puppets(
-            session
-                .players()
-                .into_iter()
-                .filter_map(|p| {
-                    let (s, me) = (p.sample?, local?);
-                    (distance(s.pos, me.pos) <= PUPPET_MAX_M).then_some((p.id, s.pos, s.heading, s.speed))
-                })
+        // (A player driving gets a car of their model instead: `set_remote_cars`.)
+        let near: Vec<(u8, victory_mp::Sample)> = session
+            .players()
+            .into_iter()
+            .filter_map(|p| {
+                let (s, me) = (p.sample?, local?);
+                (distance(s.pos, me.pos) <= PUPPET_MAX_M).then_some((p.id, s))
+            })
+            .collect();
+        let in_car = |s: &victory_mp::Sample| s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
+        crate::title_cheats::set_puppets(near.iter().filter(|(_, s)| !in_car(s)).map(|(id, s)| (*id, s.pos, s.heading, s.speed)).collect());
+        crate::title_cheats::set_remote_cars(
+            near.iter()
+                .filter(|(_, s)| in_car(s))
+                .map(|(id, s)| crate::title_cheats::CarTarget { player: *id, hash: s.vehicle, pos: s.pos, heading: s.heading, pitch: s.pitch, roll: s.roll })
                 .collect(),
         );
         // Where each other player is drawn now, for the markers.
@@ -368,6 +406,64 @@ fn run(base: usize, cfg: &Config) {
     }
 }
 
+/// Said once: the first drive's model and tilt.
+static SAID_CAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A body's nose-up pitch and right roll from its rows (+0x40 right, +0x50 forward, +0x60 up).
+fn tilt(b: &[u8]) -> Option<(f32, f32)> {
+    let (fz, rz, uz) = (f32_at(b, 0x58)?, f32_at(b, 0x48)?, f32_at(b, 0x68)?);
+    if ![fz, rz, uz].iter().all(|v| v.is_finite() && v.abs() <= 1.01) {
+        return None;
+    }
+    Some((fz.clamp(-1.0, 1.0).asin(), (-rz).atan2(uz)))
+}
+
+/// How a player moves, from their speed (m/s).
+fn motion_of(speed: f32, driving: bool) -> u8 {
+    match speed {
+        _ if driving => motion::STILL,
+        s if s < 0.4 => motion::STILL,
+        s if s < 2.6 => motion::WALK,
+        s if s < 5.5 => motion::RUN,
+        _ => motion::SPRINT,
+    }
+}
+
+/// Whether the clock, the weather and the wanted level are shared (on unless
+/// `VICTORY_MP_WORLD=0`).
+fn world_sync_on() -> bool {
+    std::env::var("VICTORY_MP_WORLD").map_or(true, |v| v.trim() != "0")
+}
+
+/// Players nearer than this (metres) share a wanted level.
+const SHARED_WANTED_M: f32 = 250.0;
+
+/// What the session asks of this game: the first player's clock and weather when that is
+/// not us, and the highest wanted level of the players near us.
+fn world_want(session: &Session, local: Option<Pose>) -> crate::title_cheats::WorldWant {
+    let me = session.status().id;
+    let players = session.players();
+    let first = players.iter().filter(|p| p.sample.is_some_and(|s| s.clock_s != proto::NO_CLOCK)).min_by_key(|p| p.id);
+    let leader = first.filter(|p| me.is_none_or(|me| p.id < me)).and_then(|p| p.sample);
+    let shared = std::env::var("VICTORY_MP_SHARED_WANTED").map_or(true, |v| v.trim() != "0");
+    let wanted_at_least = if shared {
+        players
+            .iter()
+            .filter_map(|p| p.sample)
+            .filter(|s| local.is_some_and(|me| distance(s.pos, me.pos) <= SHARED_WANTED_M))
+            .map(|s| s.wanted)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    crate::title_cheats::WorldWant {
+        clock_s: leader.map(|s| s.clock_s),
+        weather: leader.map(|s| s.weather).filter(|w| w[1] != 255),
+        wanted_at_least,
+    }
+}
+
 /// The top-right list: one line of state and each other player with their
 /// distance from us and ping.
 fn list(session: &Session, local: Option<Pose>) -> (String, Vec<PlayerRow>) {
@@ -388,6 +484,9 @@ fn list(session: &Session, local: Option<Pose>) -> (String, Vec<PlayerRow>) {
             }
             if let Some(r) = p.rtt_ms {
                 parts.push(format!("{r} ms"));
+            }
+            if let Some(stars) = p.sample.map(|s| s.wanted).filter(|w| *w > 0) {
+                parts.push("★".repeat(usize::from(stars)));
             }
             PlayerRow { name: p.name, detail: parts.join(" · ") }
         })
