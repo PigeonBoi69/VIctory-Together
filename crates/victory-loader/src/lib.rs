@@ -38,6 +38,7 @@ pub mod resolve;
 pub mod rt_preset;
 pub mod stream_limits;
 pub mod queue_hook;
+pub mod spawn_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;

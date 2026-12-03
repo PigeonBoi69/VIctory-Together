@@ -1,0 +1,29 @@
+# The dedicated multiplayer server. In this folder:
+#   docker compose up -d          start it (builds the image the first time)
+#   docker compose logs -f        watch who joins and leaves
+#   docker attach victory-mp      type commands: list, kick <id>, ban <id>
+#                                 (leave with Ctrl-P then Ctrl-Q, not Ctrl-C)
+#   docker compose down           stop it
+#
+# Players join with the launcher's MULTIPLAYER tab: Join, this machine's
+# address, port 47770. Open/forward UDP 47770 on the router for players
+# outside your home network.
+
+services:
+  victory-mp:
+    container_name: victory-mp
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: victory-mp-server:latest
+    restart: unless-stopped
+    ports:
+      - "47770:47770/udp"
+    environment:
+      MP_SERVER_NAME: "VIctory server"
+      MP_MAX_PLAYERS: "8"
+      # Uncomment to let only the addresses in data/allow.txt join (one IP a line):
+      # MP_ALLOW: /data/allow.txt
+    volumes:
+      - ./data:/data
+    stdin_open: true

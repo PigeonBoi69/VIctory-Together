@@ -37,6 +37,103 @@ pub fn publish(name: &'static str, rows: Vec<(String, String)>) {
     }
 }
 
+/// A line of the multiplayer player list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerRow {
+    pub name: String,
+    /// What is said at the right: distance, ping.
+    pub detail: String,
+}
+
+static PLAYERS: Mutex<(String, Vec<PlayerRow>)> = Mutex::new((String::new(), Vec::new()));
+static PLAYERS_ON: AtomicBool = AtomicBool::new(false);
+static PLAYERS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gives the player list (the multiplayer mod, `victory_hle::mp_game`): a
+/// line of state and the players. It is drawn at the top right while the menu
+/// switch `Show player list` is on, even with the HUD off. Never called
+/// unless `VICTORY_MP` runs, so nothing is drawn or redrawn otherwise.
+pub fn publish_player_list(state: String, rows: Vec<PlayerRow>) {
+    let mut now = PLAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    if *now != (state.clone(), rows.clone()) {
+        *now = (state, rows);
+        PLAYERS_VERSION.fetch_add(1, Relaxed);
+    }
+    PLAYERS_ON.store(true, Relaxed);
+}
+
+/// Whether the list is to be drawn: given, and the switch on.
+pub(crate) fn player_list_shown() -> bool {
+    PLAYERS_ON.load(Relaxed) && crate::live::PLAYER_LIST.get()
+}
+
+/// Changes when the list does (what the panel redraws for).
+pub(crate) fn player_list_version() -> u64 {
+    PLAYERS_VERSION.load(Relaxed)
+}
+
+pub(crate) fn player_list() -> (String, Vec<PlayerRow>) {
+    PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Where the camera is and which way it faces, in the same world as the
+/// players (metres): the multiplayer mod reads it from the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraBasis {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
+}
+
+/// A player to mark in the world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerPlayer {
+    /// The player's id in the session (its clothes come from it).
+    pub id: u8,
+    pub name: String,
+    /// World metres: the ped's own point (not the feet).
+    pub pos: [f32; 3],
+    /// Metres from the local player (`None`: not known now); the name tag shows within 6 m.
+    pub dist: Option<f32>,
+    /// A real pedestrian of the game's stands for this player (the mod keeps one at their
+    /// position): the figure is not drawn, only the name tag over its head.
+    pub puppet: bool,
+    /// In a vehicle (drawn as a car, not a person).
+    pub in_vehicle: bool,
+    /// Metres per second, for the figure's stride.
+    pub speed: f32,
+}
+
+static MARKER_PLAYERS: Mutex<Vec<MarkerPlayer>> = Mutex::new(Vec::new());
+static MARKERS_ON: AtomicBool = AtomicBool::new(false);
+static CAMERA_READER: std::sync::OnceLock<fn() -> Option<CameraBasis>> = std::sync::OnceLock::new();
+
+/// How the overlay reads the camera when it draws (so the markers follow the
+/// picture, not the last time the mod looked). Called once, by the mod.
+pub fn set_camera_reader(f: fn() -> Option<CameraBasis>) {
+    let _ = CAMERA_READER.set(f);
+}
+
+/// The players to mark; never called unless the multiplayer mod runs.
+pub fn publish_marker_players(players: Vec<MarkerPlayer>) {
+    *MARKER_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()) = players;
+    MARKERS_ON.store(true, Relaxed);
+}
+
+/// Whether markers are to be drawn: the mod gave players and the camera
+/// reader, and the menu switch is on.
+pub(crate) fn markers_shown() -> bool {
+    MARKERS_ON.load(Relaxed) && crate::live::PLAYER_MARKERS.get() && CAMERA_READER.get().is_some()
+}
+
+/// The camera now and the players, for one frame's markers.
+pub(crate) fn markers() -> Option<(CameraBasis, Vec<MarkerPlayer>)> {
+    let cam = CAMERA_READER.get()?();
+    let players = MARKER_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    cam.map(|c| (c, players))
+}
+
 /// Each section's name, seconds since it was given, and rows.
 pub(crate) fn sections() -> Vec<(&'static str, f32, Vec<(String, String)>)> {
     let sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,6 +275,14 @@ pub enum Cheat {
     /// God mode turned on (`true`) or off: the player's health refilled on
     /// the game's update while on.
     GodMode(bool),
+    /// One more ped of the player's own model, made by the game's own ped spawn
+    /// in front of the player (the multiplayer mod's first test of making
+    /// a character; only offered with `VICTORY_MP_SPAWNTEST=1`).
+    SpawnTestPed,
+    /// The nearest ordinary pedestrian of the game's, moved to 4 m in front of the
+    /// player by the game's own "put a ped here" and kept there (the multiplayer mod's
+    /// way to a character that is really in the game: one the game made itself).
+    PullPed,
 }
 
 /// The game's cheat vehicles the Cheats tab spawns: the number of the
@@ -189,7 +294,7 @@ pub const CHEAT_VEHICLES: [(u8, &str); 8] =
 
 impl Cheat {
     /// Each kind of cheat once (a time of day stands for all hours).
-    pub const ALL: [Cheat; 10] = [
+    pub const ALL: [Cheat; 12] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -200,6 +305,8 @@ impl Cheat {
         Cheat::SpawnVehicle(0),
         Cheat::AddCash,
         Cheat::GodMode(false),
+        Cheat::SpawnTestPed,
+        Cheat::PullPed,
     ];
 
     /// A number for passing through the game's task queue: the kind in the
@@ -216,6 +323,8 @@ impl Cheat {
             Cheat::SpawnVehicle(i) => 7 | u32::from(i) << 8,
             Cheat::AddCash => 8,
             Cheat::GodMode(on) => 9 | u32::from(on) << 8,
+            Cheat::SpawnTestPed => 10,
+            Cheat::PullPed => 11,
         }
     }
 
@@ -258,6 +367,8 @@ impl Cheat {
             Cheat::SpawnVehicle(_) => "Spawn a cheat vehicle",
             Cheat::AddCash => "Add cash",
             Cheat::GodMode(_) => "God mode",
+            Cheat::SpawnTestPed => "Spawn a test ped",
+            Cheat::PullPed => "Move a pedestrian to me",
         }
     }
 }

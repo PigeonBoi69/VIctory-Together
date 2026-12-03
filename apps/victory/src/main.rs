@@ -246,6 +246,12 @@ fn main() -> Result<()> {
     if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
+    // The launcher's PLAY without its window (for the Linux launcher).
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("launch") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(launcher::launch(&args)?);
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {

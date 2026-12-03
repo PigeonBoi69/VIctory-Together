@@ -470,6 +470,18 @@ impl Xma {
 
     /// Moves the title's read block on, which frees output space.
     fn advance_read(&self, index: u32, blocks: u32) {
+        // Blocks the title takes that the decoder had not written yet are sound it plays
+        // stale or silent: a gap, which is what a crackle is. Counted for [`health`].
+        if let Some(context) = self.context(index) {
+            let size = context.field(0, 22, 5).max(1);
+            let (write, read) = (context.field(0, 27, 5) % size, context.field(9, 0, 5) % size);
+            let ready = if context.field(1, 31, 1) == 0 { size } else { (write + size - read) % size };
+            health::TAKES.fetch_add(1, Relaxed);
+            if blocks.min(size) > ready {
+                health::UNDERRUN_BLOCKS.fetch_add(u64::from(blocks.min(size) - ready), Relaxed);
+                health::UNDERRUNS.fetch_add(1, Relaxed);
+            }
+        }
         let Some(context) = self.context(index) else {
             return;
         };
@@ -505,9 +517,57 @@ impl Xma {
             }
         }
         let took = start.elapsed();
+        health::PASSES.fetch_add(1, Relaxed);
+        health::MAX_PASS_US.fetch_max(took.as_micros() as u64, Relaxed);
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+    }
+}
+
+/// What the decoder and the title's mixer did to each other, for the log: how often the title
+/// took blocks the decoder had not written (a gap in the sound), how long a decoding pass took
+/// and how long the decoder waited between two (a thread that is not scheduled in time).
+mod health {
+    use std::sync::atomic::AtomicU64;
+    pub static TAKES: AtomicU64 = AtomicU64::new(0);
+    pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+    pub static UNDERRUN_BLOCKS: AtomicU64 = AtomicU64::new(0);
+    pub static PASSES: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_PASS_US: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_GAP_US: AtomicU64 = AtomicU64::new(0);
+    pub static LATE_GAPS: AtomicU64 = AtomicU64::new(0);
+}
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Logs, every 10 s while it is not quiet, how the last 10 s of XMA decoding went
+/// (`VICTORY_AUDIO_HEALTH=0` leaves it out).
+fn report_health(window: &mut Instant) {
+    if window.elapsed() < std::time::Duration::from_secs(10) {
+        return;
+    }
+    *window = Instant::now();
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Relaxed);
+    let (takes, underruns, blocks, passes, pass, gap, late) = (
+        take(&health::TAKES),
+        take(&health::UNDERRUNS),
+        take(&health::UNDERRUN_BLOCKS),
+        take(&health::PASSES),
+        take(&health::MAX_PASS_US),
+        take(&health::MAX_GAP_US),
+        take(&health::LATE_GAPS),
+    );
+    if takes > 0 && std::env::var("VICTORY_AUDIO_HEALTH").map_or(true, |v| v.trim() != "0") {
+        tracing::info!(
+            takes,
+            underruns,
+            underrun_blocks = blocks,
+            passes,
+            max_pass_ms = pass as f64 / 1000.0,
+            max_gap_ms = gap as f64 / 1000.0,
+            gaps_over_8_ms = late,
+            "XMA audio, last 10 s: the title took blocks not yet decoded {underruns} times"
+        );
     }
 }
 
@@ -695,6 +755,48 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread is scheduled ahead of everything else the process runs
+/// (`VICTORY_AUDIO_PRIORITY=0` leaves it at normal priority, `=1` only raises it a
+/// step). A ring holds four 2.7 ms blocks, so a thread that waits behind busy
+/// threads for ten milliseconds or more leaves a gap in the sound, and at a low
+/// frame rate every core is busy with the renderer's workers, whose own priority
+/// goes up to "highest": a decoder at "highest" too waits its turn among them.
+/// The thread joins the multimedia scheduler's "Pro Audio" class (what audio
+/// threads of other programs do), which keeps its share of the processor when
+/// the rest is saturated; without it, it runs at "time critical".
+fn raise_decoder_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        let setting = std::env::var("VICTORY_AUDIO_PRIORITY").unwrap_or_default();
+        match setting.trim() {
+            "0" => return,
+            "1" => {
+                // SAFETY: the pseudo-handle of the calling thread.
+                let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
+                tracing::info!(raised, "XMA decoder thread priority: highest (VICTORY_AUDIO_PRIORITY=1)");
+                return;
+            }
+            _ => {}
+        }
+        let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+        let mut index = 0u32;
+        // SAFETY: a NUL-terminated name and a place for the task's index; the handle (if any)
+        // is kept for the life of the thread, which never ends.
+        let (class, critical) = unsafe {
+            let handle = AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index);
+            // 2: AVRT_PRIORITY_CRITICAL.
+            (!handle.is_null(), !handle.is_null() && AvSetMmThreadPriority(handle, 2) != 0)
+        };
+        // SAFETY: the pseudo-handle of the calling thread.
+        let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0;
+        tracing::info!(class, critical, raised, "XMA decoder thread: multimedia class \"Pro Audio\" and time-critical priority (VICTORY_AUDIO_PRIORITY=0 leaves it normal, =1 only highest)");
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -704,8 +806,18 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder_priority();
+                    let (mut window, mut last) = (Instant::now(), Instant::now());
                     loop {
+                        // The wait between two passes, which ought to be about 2 ms.
+                        let gap = last.elapsed();
+                        health::MAX_GAP_US.fetch_max(gap.as_micros() as u64, Relaxed);
+                        if gap.as_millis() > 8 {
+                            health::LATE_GAPS.fetch_add(1, Relaxed);
+                        }
                         xma().pump();
+                        last = Instant::now();
+                        report_health(&mut window);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }

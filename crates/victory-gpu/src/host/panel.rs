@@ -396,6 +396,8 @@ pub(super) struct Panel {
     generation: Option<ui::Generation>,
     /// The frame recording's mark drawn (`crate::flashrec`).
     mark: Option<String>,
+    /// The player list's version and whether shown, as last drawn.
+    list_seen: (u64, bool),
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -422,8 +424,12 @@ impl Panel {
         if self.startup.as_ref().is_some_and(|s| !s.shown()) {
             self.startup = None;
         }
-        let shown =
-            overlay::menu_open() || overlay::hud_shown() || self.startup.is_some() || rec_mark().is_some();
+        let shown = overlay::menu_open()
+            || overlay::hud_shown()
+            || self.startup.is_some()
+            || rec_mark().is_some()
+            || overlay::feed::player_list_shown()
+            || overlay::feed::markers_shown();
         if !shown {
             self.primitives.clear();
         }
@@ -455,6 +461,7 @@ impl Panel {
             startup: overlay::startup_card().then(|| StartupState::new(now)),
             generation: None,
             mark: None,
+            list_seen: (0, false),
         }
     }
 
@@ -471,7 +478,13 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
+        if !overlay::hud_shown()
+            && !overlay::menu_open()
+            && self.startup.is_none()
+            && rec_mark().is_none()
+            && !overlay::feed::player_list_shown()
+            && !overlay::feed::markers_shown()
+        {
             self.frames = 0;
             return;
         }
@@ -683,6 +696,15 @@ impl Panel {
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
             }
+            if overlay::feed::player_list_shown() {
+                let (state, rows) = overlay::feed::player_list();
+                ui::player_list(ctx, &state, &rows);
+            }
+            if overlay::feed::markers_shown()
+                && let Some((cam, players)) = overlay::feed::markers()
+            {
+                ui::markers(ctx, &cam, &players, crate::live::MARKER_FOV.get());
+            }
             if menu && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
             }
@@ -770,8 +792,12 @@ impl Panel {
             .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        // The list's version, and whether it is shown, as drawn (a change redraws).
+        let list_now = (overlay::feed::player_list_version(), overlay::feed::player_list_shown());
+        let list_moved = self.list_seen != list_now;
+        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked || list_moved || overlay::feed::markers_shown() {
             self.mark = mark;
+            self.list_seen = list_now;
             let card = self.startup.as_mut().map(|s| {
                 s.last_run = Some(Instant::now());
                 s.now()

@@ -17,6 +17,14 @@ pub fn set_main_image(base: usize) {
     crate::title_settings::start(base);
     #[cfg(all(windows, target_arch = "x86_64"))]
     crate::title_cheats::start(base);
+    #[cfg(windows)]
+    crate::mp_probe::start(base);
+    #[cfg(windows)]
+    crate::mp_cam::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::mp_code::start(base);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::mp_game::start(base);
 }
 
 pub fn main_image() -> Option<usize> {

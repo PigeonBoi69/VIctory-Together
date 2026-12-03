@@ -280,22 +280,25 @@ pub(crate) enum Tab {
     Switches,
     Diagnostics,
     Cheats,
+    /// Multiplayer test buttons (spawn, pull); shown with the Cheats tab, which they need.
+    Multiplayer,
 }
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 7] = [
     (Tab::Stats, "PERFORMANCE"),
     (Tab::Title, "GAME SETTINGS"),
     (Tab::Lighting, "LIGHTING"),
     (Tab::Switches, "RUNTIME"),
     (Tab::Diagnostics, "TOOLS"),
     (Tab::Cheats, "CHEATS"),
+    (Tab::Multiplayer, "MP DEBUG"),
 ];
 
 /// The tabs shown: the Cheats tab only once it is switched on
 /// (`VICTORY_CHEATS`, Runtime → Overlay).
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
-    TABS.into_iter().filter(move |(t, _)| *t != Tab::Cheats || cheats)
+    TABS.into_iter().filter(move |(t, _)| !matches!(*t, Tab::Cheats | Tab::Multiplayer) || cheats)
 }
 
 /// Right-hand contextual inspector content for the currently focused setting.
@@ -967,6 +970,276 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
                     }
                 });
         });
+}
+
+/// The multiplayer player list in the upper right corner: a title with the
+/// session's state, then each other player's name and, at the right,
+/// distance and ping.
+pub(crate) fn player_list(ctx: &egui::Context, state: &str, rows: &[super::feed::PlayerRow]) {
+    egui::Area::new(egui::Id::new("victory player list"))
+        .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(HUD_BG)
+                .stroke(Stroke::new(1.0f32, BORDER_CRISP))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(230.0);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new("PLAYERS").size(10.0).strong().color(ROSE));
+                    ui.label(RichText::new(state).size(10.5).color(DIM));
+                    if rows.is_empty() {
+                        ui.label(RichText::new("No one else yet").size(11.5).color(FAINT));
+                    }
+                    for r in rows {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&r.name).size(12.0).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(&r.detail).size(11.0).color(DIM));
+                            });
+                        });
+                    }
+                });
+        });
+}
+
+/// Where `p` is on the screen for a camera and a vertical field of view of
+/// `vfov_deg` degrees on a screen `aspect` wide for each unit high: (x, y) in
+/// -1..1 across and up the screen when it is in view, and its depth in
+/// metres; `None` when it is behind the camera.
+pub(crate) fn project(cam: &super::feed::CameraBasis, p: [f32; 3], vfov_deg: f32, aspect: f32) -> Option<(f32, f32, f32)> {
+    let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
+    let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+    let (x, y, z) = (dot(cam.right), dot(cam.up), dot(cam.forward));
+    if z < 0.05 {
+        return None;
+    }
+    let ty = (vfov_deg.to_radians() / 2.0).tan();
+    Some((x / (z * ty * aspect), y / (z * ty), z))
+}
+
+/// A person as a few lines on the screen, from where the feet and the top of
+/// the head are: a head, a body, two arms and two legs, `swing` (a fraction of
+/// the height) apart in the stride.
+pub(crate) struct Figure {
+    pub head: (Pos2, f32),
+    pub bones: Vec<[Pos2; 2]>,
+    /// What is worn: a line, and how many times the bones' width it is drawn with.
+    pub clothes: Vec<(Cloth, [Pos2; 2], f32)>,
+    /// The lines' width.
+    pub width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cloth {
+    Shirt,
+    Shorts,
+}
+
+/// A player's clothes (shirt, shorts) by their id in the session: the same each time, and
+/// different for the eight places of a session.
+pub(crate) fn outfit(id: u8) -> (Color32, Color32) {
+    const OUTFITS: [([u8; 3], [u8; 3]); 8] = [
+        ([246, 138, 178], [40, 52, 110]),  // rose, navy
+        ([250, 210, 70], [30, 150, 140]),  // yellow, teal
+        ([240, 240, 240], [30, 30, 36]),   // white, black
+        ([240, 130, 50], [90, 90, 100]),   // orange, grey
+        ([150, 110, 230], [235, 235, 235]), // violet, white
+        ([70, 170, 90], [120, 80, 50]),    // green, brown
+        ([210, 60, 60], [60, 90, 140]),    // red, denim
+        ([60, 200, 230], [230, 130, 40]),  // cyan, orange
+    ];
+    let (s, h) = OUTFITS[usize::from(id) % OUTFITS.len()];
+    (Color32::from_rgb(s[0], s[1], s[2]), Color32::from_rgb(h[0], h[1], h[2]))
+}
+
+pub(crate) fn figure(feet: Pos2, top: Pos2, swing: f32) -> Figure {
+    let axis = top - feet;
+    let h = axis.length().max(1.0);
+    let u = axis / h;
+    let s = vec2(-u.y, u.x);
+    // `t` of the way up, `side` of the height to the side.
+    let at = |t: f32, side: f32| feet + u * (t * h) + s * (side * h);
+    let bones = vec![
+        [at(0.5, 0.0), at(0.82, 0.0)],
+        [at(0.82, 0.0), at(0.88, 0.0)],
+        [at(0.5, 0.035), at(0.0, 0.07 + swing)],
+        [at(0.5, -0.035), at(0.0, -0.07 - swing)],
+        [at(0.8, 0.09), at(0.5, 0.13 - swing * 0.6)],
+        [at(0.8, -0.09), at(0.5, -0.13 + swing * 0.6)],
+    ];
+    let clothes = vec![
+        (Cloth::Shirt, [at(0.52, 0.0), at(0.82, 0.0)], 2.6),
+        (Cloth::Shirt, [at(0.8, 0.09), at(0.65, 0.115 - swing * 0.3)], 1.5),
+        (Cloth::Shirt, [at(0.8, -0.09), at(0.65, -0.115 + swing * 0.3)], 1.5),
+        (Cloth::Shorts, [at(0.5, 0.035), at(0.28, 0.055 + swing * 0.6)], 1.7),
+        (Cloth::Shorts, [at(0.5, -0.035), at(0.28, -0.055 - swing * 0.6)], 1.7),
+    ];
+    Figure { head: (at(0.94, 0.0), 0.065 * h), bones, clothes, width: (0.045 * h).max(2.0) }
+}
+
+/// Within this many metres of you a player carries just their name over their head.
+pub(crate) const NAME_TAG_M: f32 = 6.0;
+
+/// What the label over a player says, and whether it is the close name tag: the name alone
+/// within [`NAME_TAG_M`] of you, else the name and how far (from you, as the list says it;
+/// from the camera when that is not known).
+pub(crate) fn tag_text(name: &str, from_you: Option<f32>, from_camera: f32) -> (String, bool) {
+    match from_you {
+        Some(d) if d <= NAME_TAG_M => (name.to_owned(), true),
+        Some(d) => (format!("{name} {d:.0} m"), false),
+        None => (format!("{name} {from_camera:.0} m"), false),
+    }
+}
+
+/// A person (or a car) in the world: the lines of [`figure`] over the feet and
+/// the top of the head, with the name above.
+fn paint_person(painter: &egui::Painter, feet: Pos2, top: Pos2, name: &str, tag: bool, in_vehicle: bool, swing: f32, id: u8, body: bool) {
+    let fig = figure(feet, top, swing);
+    if !body {
+        // A real pedestrian of the game's is there: only the label is ours.
+    } else if in_vehicle {
+        let h = (top - feet).length().max(1.0);
+        let rect = Rect::from_min_max(pos2(feet.x - 1.3 * h, feet.y - 0.8 * h), pos2(feet.x + 1.3 * h, feet.y));
+        painter.rect_filled(rect, 0.2 * h, Color32::from_rgba_unmultiplied(68, 218, 202, 90));
+        painter.rect_stroke(rect, 0.2 * h, Stroke::new(fig.width.min(3.0), TEAL), StrokeKind::Inside);
+    } else {
+        let skin = Color32::from_rgb(232, 190, 150);
+        let (shirt, shorts) = outfit(id);
+        for b in &fig.bones {
+            painter.line_segment(*b, Stroke::new(fig.width + 2.0, Color32::BLACK));
+        }
+        for (_, seg, k) in &fig.clothes {
+            painter.line_segment(*seg, Stroke::new(fig.width * k + 2.0, Color32::BLACK));
+        }
+        painter.circle_filled(fig.head.0, fig.head.1 + 1.0, Color32::BLACK);
+        for b in &fig.bones {
+            painter.line_segment(*b, Stroke::new(fig.width, skin));
+        }
+        for (cloth, seg, k) in &fig.clothes {
+            let colour = if *cloth == Cloth::Shirt { shirt } else { shorts };
+            painter.line_segment(*seg, Stroke::new(fig.width * k, colour));
+        }
+        painter.circle_filled(fig.head.0, fig.head.1, skin);
+    }
+    let top_of = if in_vehicle { feet.y - (top - feet).length() } else { top.y };
+    if tag {
+        // The close name tag: bigger, a little higher, with a pointer down to the head.
+        let galley = painter.layout_no_wrap(name.to_owned(), FontId::proportional(16.0), TEXT);
+        let rect = Rect::from_center_size(pos2(top.x, top_of - 24.0), galley.size() + vec2(16.0, 8.0));
+        painter.rect_filled(rect, 5.0, HUD_BG);
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0f32, ROSE), StrokeKind::Inside);
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(top.x - 5.0, rect.bottom()), pos2(top.x + 5.0, rect.bottom()), pos2(top.x, rect.bottom() + 6.0)],
+            ROSE,
+            Stroke::NONE,
+        ));
+        painter.galley(rect.min + vec2(8.0, 4.0), galley, TEXT);
+        return;
+    }
+    let galley = painter.layout_no_wrap(name.to_owned(), FontId::proportional(13.0), TEXT);
+    let rect = Rect::from_center_size(pos2(top.x, top_of - 14.0), galley.size() + vec2(12.0, 6.0));
+    painter.rect_filled(rect, 4.0, HUD_BG);
+    painter.galley(rect.min + vec2(6.0, 3.0), galley, TEXT);
+}
+
+/// Names and distances over the other players in the world (the multiplayer
+/// mod). One that is off the screen or behind the camera is held at the edge
+/// with a small arrow toward it.
+pub(crate) fn markers(ctx: &egui::Context, cam: &super::feed::CameraBasis, players: &[super::feed::MarkerPlayer], vfov_deg: f32) {
+    let screen = ctx.content_rect();
+    let (w, h) = (screen.width(), screen.height());
+    if w < 2.0 || h < 2.0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("victory markers")));
+    let c = screen.center();
+    let margin = 36.0;
+    for pl in players {
+        // The ped's own point is about its hips: the feet are `origin_height` below
+        // it and the head 1.8 m over them (a guess; `VICTORY_MP_ORIGIN_HEIGHT`).
+        static ORIGIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let origin = *ORIGIN.get_or_init(|| {
+            std::env::var("VICTORY_MP_ORIGIN_HEIGHT").ok().and_then(|v| v.trim().parse().ok()).filter(|v: &f32| (0.0..=3.0).contains(v)).unwrap_or(1.0)
+        });
+        let feet_w = [pl.pos[0], pl.pos[1], pl.pos[2] - origin];
+        let top_w = [feet_w[0], feet_w[1], feet_w[2] + 1.8];
+        let to_px = |(x, y, _): (f32, f32, f32)| pos2(c.x + x * w / 2.0, c.y - y * h / 2.0);
+        if let (Some(f), Some(t)) = (project(cam, feet_w, vfov_deg, w / h), project(cam, top_w, vfov_deg, w / h)) {
+            let (fp, tp) = (to_px(f), to_px(t));
+            let height = (fp - tp).length();
+            let seen = screen.expand(height);
+            if height >= 14.0 && (seen.contains(fp) || seen.contains(tp)) {
+                let swing = if pl.speed > 0.5 { (ctx.input(|i| i.time) as f32 * 7.0).sin() * 0.06 } else { 0.0 };
+                let away = {
+                    let d = [pl.pos[0] - cam.pos[0], pl.pos[1] - cam.pos[1], pl.pos[2] - cam.pos[2]];
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                };
+                let (text, tag) = tag_text(&pl.name, pl.dist, away);
+                paint_person(&painter, fp, tp, &text, tag, pl.in_vehicle, swing, pl.id, !pl.puppet);
+                continue;
+            }
+        }
+        // (A little above the head, for a dot and an arrow.)
+        let head = [feet_w[0], feet_w[1], top_w[2] + 0.3];
+        let dist = {
+            let d = [pl.pos[0] - cam.pos[0], pl.pos[1] - cam.pos[1], pl.pos[2] - cam.pos[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        };
+        // (VICTORY_MP_MARKER_DEBUG=1: how far above the camera the head is, and
+        // the camera's pitch, to see why a marker sits where it does.)
+        static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let label = if *DEBUG.get_or_init(|| std::env::var("VICTORY_MP_MARKER_DEBUG").is_ok_and(|v| v == "1")) {
+            format!("{} {:.0} m, dz {:+.1}, pitch {:.0}", pl.name, dist, head[2] - cam.pos[2], cam.forward[2].asin().to_degrees())
+        } else {
+            format!("{} {:.0} m", pl.name, dist)
+        };
+        match project(cam, head, vfov_deg, w / h) {
+            Some((x, y, _)) if x.abs() <= 1.0 && y.abs() <= 1.0 => {
+                let at = pos2(c.x + x * w / 2.0, c.y - y * h / 2.0);
+                painter.circle_filled(at + vec2(0.0, 12.0), 4.0, TEAL);
+                painter.circle_stroke(at + vec2(0.0, 12.0), 4.0, Stroke::new(1.0f32, Color32::BLACK));
+                let galley = painter.layout_no_wrap(label, FontId::proportional(13.0), TEXT);
+                let rect = Rect::from_center_size(at, galley.size() + vec2(12.0, 6.0));
+                painter.rect_filled(rect, 4.0, HUD_BG);
+                painter.galley(rect.min + vec2(6.0, 3.0), galley, TEXT);
+            }
+            other => {
+                // Off the screen: toward it, from the camera's own right and up.
+                let d = [head[0] - cam.pos[0], head[1] - cam.pos[1], head[2] - cam.pos[2]];
+                let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+                let (mut dx, mut dy) = (dot(cam.right), dot(cam.up));
+                if other.is_none() && dx.abs() < 1e-3 && dy.abs() < 1e-3 {
+                    dy = -1.0; // straight behind: pointed down
+                }
+                if other.is_none() && dy > 0.0 && dx.abs() < dy.abs() * 0.2 {
+                    dx = if dx >= 0.0 { dy * 0.2 } else { -dy * 0.2 };
+                }
+                let k = ((w / 2.0 - margin) / dx.abs().max(1e-3)).min((h / 2.0 - margin) / dy.abs().max(1e-3));
+                let at = pos2(c.x + dx * k, c.y - dy * k);
+                let dir = vec2(dx, -dy).normalized();
+                let side = vec2(-dir.y, dir.x);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![at + dir * 9.0, at - dir * 6.0 + side * 7.0, at - dir * 6.0 - side * 7.0],
+                    AMBER,
+                    Stroke::NONE,
+                ));
+                let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), TEXT);
+                let anchor = at - dir * 20.0;
+                let rect = Rect::from_center_size(anchor, galley.size() + vec2(10.0, 4.0))
+                    .translate(vec2(0.0, 0.0));
+                let rect = rect.translate(vec2(
+                    (screen.left() + 4.0 - rect.left()).max(0.0) - (rect.right() - screen.right() + 4.0).max(0.0),
+                    (screen.top() + 4.0 - rect.top()).max(0.0) - (rect.bottom() - screen.bottom() + 4.0).max(0.0),
+                ));
+                painter.rect_filled(rect, 4.0, HUD_BG);
+                painter.galley(rect.min + vec2(5.0, 2.0), galley, TEXT);
+            }
+        }
+    }
 }
 
 /// The frame recording's mark in the upper right corner (diagnostics builds).
@@ -1923,13 +2196,18 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::SpawnVehicle(_) => "Spawns a dormant cheat vehicle roughly 10 m ahead of the player.",
         Cheat::AddCash => "Grants ~$100,000 through the game's reward transaction.",
         Cheat::GodMode(_) => "Continuously refills health every update tick. Instant-kill hits can still kill the player.",
+        Cheat::SpawnTestPed => "EXPERIMENTAL (multiplayer, VICTORY_MP_SPAWNTEST=1, set before the game starts): makes one more character of your own model about 4 m in front of you, inside the game's own next ped spawn, so stand where pedestrians appear and wait a few seconds. Back up your save first: it may crash the game or end up in the save.",
+        Cheat::PullPed => "EXPERIMENTAL (multiplayer, VICTORY_MP_SPAWNTEST=1): takes the nearest ordinary pedestrian within 30 m and puts it 4 m in front of you with the game's own placement, keeping it there until you press again. It is one the game made, so it is really in the game, with its own model and animations; it may still walk about, and the game may remove it.",
     }
 }
 
 /// The hours the time-of-day buttons offer.
 const CHEAT_HOURS: [(u8, &str); 4] = [(6, "06:00"), (12, "12:00"), (19, "19:00"), (0, "00:00")];
 
-fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
+fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32, tab: Tab) {
+    // The same machinery (verified-by-bytes buttons, inspector) serves the Cheats tab and the
+    // multiplayer debug tab; only the sections differ.
+    let mp = tab == Tab::Multiplayer;
     use super::feed::{Cheat, Outcome};
     let cheats = super::feed::cheats();
     let Some(each) = cheats.each.as_ref() else {
@@ -1988,11 +2266,12 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
     split_settings_view(
         ui,
         state,
-        Tab::Cheats,
+        tab,
         body_h,
         |ui, state| {
             let mut inspector = InspectorInfo::default();
             let mut focused_cheat: Option<Cheat> = None;
+            if !mp {
             section_heading(ui, "PLAYER");
             let god_allowed = allowed_of(Cheat::GodMode(false));
             let mut god = super::feed::god_mode();
@@ -2044,6 +2323,14 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                 };
             }
 
+            }
+            if mp {
+            section_heading(ui, "TEST CHARACTERS (VICTORY_MP_SPAWNTEST=1)");
+            cheat_row(ui, state, &mut inspector, &mut focused_cheat, "cheat.spawn_ped", Cheat::SpawnTestPed, "SPAWN");
+            cheat_row(ui, state, &mut inspector, &mut focused_cheat, "cheat.pull_ped", Cheat::PullPed, "PULL");
+            }
+
+            if !mp {
             section_heading(ui, "SPAWN VEHICLE");
             let spawn_allowed = allowed_of(Cheat::SpawnVehicle(0));
             ui.add_space(4.0);
@@ -2067,6 +2354,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                     meta: vec![],
                     reset_entry: None,
                 };
+            }
             }
             (inspector, focused_cheat)
         },
@@ -2097,7 +2385,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
                 }
             }
             ui.add_space(16.0);
-            ui.label(RichText::new("Story mode only. Disable under Runtime → Overlay & Interface → Cheats tab.").size(11.0).color(FAINT));
+            ui.label(RichText::new(if mp { "Experimental. Back up your save first. Joining and leaving games will get its own tab later." } else { "Story mode only. Disable under Runtime → Overlay & Interface → Cheats tab." }).size(11.0).color(FAINT));
         },
     );
 }
@@ -2399,7 +2687,8 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                         Tab::Lighting => lighting_tab(ui, state, ambient_on, inner_h),
                         Tab::Switches => switches_tab(ui, state, inner_h),
                         Tab::Diagnostics => diagnostics_tab(ui, actions, state, stats.now, inner_h),
-                        Tab::Cheats => cheats_tab(ui, state, inner_h),
+                        Tab::Cheats => cheats_tab(ui, state, inner_h, Tab::Cheats),
+                        Tab::Multiplayer => cheats_tab(ui, state, inner_h, Tab::Multiplayer),
                     }
                 });
 
@@ -2666,13 +2955,128 @@ pub(crate) mod tests {
         // The Cheats tab (shown only with VICTORY_CHEATS, a switch another
         // test changes: built here directly).
         let out = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| cheats_tab(ui, &mut state, 400.0));
+            egui::CentralPanel::default().show(ctx, |ui| cheats_tab(ui, &mut state, 400.0, Tab::Cheats));
         });
         assert!(!out.shapes.is_empty());
         // The HUD with frame generation's rates.
         let mut stats = stats;
         stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 });
         let out = ctx.run(egui::RawInput::default(), |ctx| hud(ctx, &stats));
+        assert!(!out.shapes.is_empty());
+    }
+
+    /// The multiplayer player list is built, empty and with players.
+    #[test]
+    fn the_player_list_builds() {
+        use super::super::feed::PlayerRow;
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let rows = vec![
+            PlayerRow { name: "Ann".into(), detail: "120 m, 15 ms".into() },
+            PlayerRow { name: "Bo".into(), detail: String::new() },
+        ];
+        for list in [&rows[..], &[]] {
+            let out = ctx.run(egui::RawInput::default(), |ctx| player_list(ctx, "Joined, ping 15 ms", list));
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_name_tag_is_for_those_within_six_metres() {
+        assert_eq!(tag_text("Second", Some(3.0), 40.0), ("Second".to_owned(), true));
+        assert_eq!(tag_text("Second", Some(6.0), 40.0), ("Second".to_owned(), true), "six metres is still close");
+        assert_eq!(tag_text("Second", Some(6.1), 3.0), ("Second 6 m".to_owned(), false));
+        assert_eq!(tag_text("Second", Some(48.4), 3.0), ("Second 48 m".to_owned(), false), "how far from you, not from the camera");
+        assert_eq!(tag_text("Second", None, 12.0), ("Second 12 m".to_owned(), false), "unknown: the camera's");
+    }
+
+    #[test]
+    fn each_place_of_a_session_has_its_own_clothes() {
+        let all: Vec<(Color32, Color32)> = (0..8).map(outfit).collect();
+        for i in 0..8 {
+            for j in i + 1..8 {
+                assert_ne!(all[i], all[j], "{i} and {j}");
+            }
+            assert_ne!(all[i].0, all[i].1, "a shirt and shorts of one colour");
+        }
+        assert_eq!(outfit(3), outfit(3));
+        assert_eq!(outfit(11), outfit(3), "the ninth and later take the eight again");
+        // The clothes lie on the body: the shirt above the shorts, inside the figure's height.
+        let fig = figure(pos2(100.0, 300.0), pos2(100.0, 100.0), 0.0);
+        let h = 200.0;
+        for (cloth, seg, _) in &fig.clothes {
+            for p in seg {
+                assert!((p.y - 300.0).abs() <= h + 1.0 && (p.x - 100.0).abs() < 0.2 * h, "{cloth:?} {p:?}");
+            }
+        }
+        let low = |c: Cloth| fig.clothes.iter().filter(|x| x.0 == c).flat_map(|x| x.1).map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!(low(Cloth::Shirt) < low(Cloth::Shorts), "the shirt is above the shorts");
+    }
+
+    #[test]
+    fn a_figure_stands_on_its_feet_whatever_its_size() {
+        for (feet, top) in [(pos2(300.0, 500.0), pos2(300.0, 300.0)), (pos2(10.0, 90.0), pos2(40.0, 30.0))] {
+            let fig = figure(feet, top, 0.0);
+            let h = (top - feet).length();
+            assert_eq!(fig.bones.len(), 6);
+            // The head is near the top, the legs end at the feet, nothing sticks out.
+            assert!((fig.head.0 - top).length() < 0.1 * h, "{:?}", fig.head);
+            let feet_ends: Vec<Pos2> = fig.bones[2..4].iter().map(|b| b[1]).collect();
+            assert!(feet_ends.iter().all(|p| (*p - feet).length() < 0.12 * h));
+            for b in &fig.bones {
+                for p in b {
+                    assert!((*p - feet).length() <= 1.05 * h, "{p:?}");
+                }
+            }
+            assert!(fig.width >= 2.0);
+        }
+        // A stride moves the feet apart, not the body.
+        let still = figure(pos2(0.0, 100.0), pos2(0.0, 0.0), 0.0);
+        let walk = figure(pos2(0.0, 100.0), pos2(0.0, 0.0), 0.06);
+        assert_eq!(still.bones[0], walk.bones[0]);
+        assert_ne!(still.bones[2][1], walk.bones[2][1]);
+    }
+
+    fn camera() -> super::super::feed::CameraBasis {
+        // At the origin, facing +y, z up.
+        super::super::feed::CameraBasis { pos: [0.0; 3], right: [1.0, 0.0, 0.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0] }
+    }
+
+    #[test]
+    fn a_point_is_projected_by_the_field_of_view() {
+        let cam = camera();
+        let ty = 30f32.to_radians().tan();
+        let (x, y, z) = project(&cam, [0.0, 10.0, 0.0], 60.0, 16.0 / 9.0).unwrap();
+        assert!(x.abs() < 1e-6 && y.abs() < 1e-6 && (z - 10.0).abs() < 1e-6);
+        // The top of a 60 degree view, and the right of it on a 16:9 screen.
+        let (_, y, _) = project(&cam, [0.0, 10.0, 10.0 * ty], 60.0, 16.0 / 9.0).unwrap();
+        assert!((y - 1.0).abs() < 1e-5, "{y}");
+        let (x, _, _) = project(&cam, [10.0 * ty * 16.0 / 9.0, 10.0, 0.0], 60.0, 16.0 / 9.0).unwrap();
+        assert!((x - 1.0).abs() < 1e-5, "{x}");
+        // Left is negative; behind the camera is nothing.
+        assert!(project(&cam, [-3.0, 10.0, 0.0], 60.0, 1.0).unwrap().0 < 0.0);
+        assert!(project(&cam, [0.0, -5.0, 0.0], 60.0, 1.0).is_none());
+        // A wider view puts the same point nearer the middle.
+        let narrow = project(&cam, [3.0, 10.0, 0.0], 40.0, 1.0).unwrap().0;
+        let wide = project(&cam, [3.0, 10.0, 0.0], 90.0, 1.0).unwrap().0;
+        assert!(wide < narrow);
+    }
+
+    #[test]
+    fn markers_build_in_view_beside_and_behind() {
+        use super::super::feed::MarkerPlayer;
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let players: Vec<MarkerPlayer> = [[0.0, 20.0, 0.0], [-80.0, 5.0, 0.0], [0.0, -30.0, 0.0], [0.0, 0.0, 50.0], [0.0, -0.01, 0.0]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pos)| MarkerPlayer { id: i as u8, name: "Ann".into(), pos, dist: (i % 2 == 0).then_some(i as f32 * 4.0), puppet: i == 1, in_vehicle: pos[0] < -50.0, speed: 2.0 })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| markers(ctx, &camera(), &players, 60.0));
         assert!(!out.shapes.is_empty());
     }
 

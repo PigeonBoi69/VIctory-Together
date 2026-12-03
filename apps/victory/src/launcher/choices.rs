@@ -106,7 +106,22 @@ pub(super) struct Choices {
     pub prepare: bool,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
+    /// Experimental multiplayer (`VICTORY_MP`): off unless chosen.
+    pub mp: bool,
+    /// Hosting (true) or joining (false) a private session.
+    pub mp_host: bool,
+    /// The name other players see.
+    pub mp_name: String,
+    /// The host's address to join (or the interface to listen on when hosting).
+    pub mp_addr: String,
+    /// The UDP port, as typed.
+    pub mp_port: String,
 }
+
+/// The UDP port a session uses unless another is typed.
+pub(super) const MP_PORT: &str = "47770";
+/// The longest player name sent.
+const MP_NAME_MAX: usize = 24;
 
 pub(super) const PROFILES: [(&str, &str); 4] = [
     ("off", "Game's own upscaler"),
@@ -170,6 +185,11 @@ impl Default for Choices {
             skip_intro: false,
             prepare: false,
             extra: String::new(),
+            mp: false,
+            mp_host: false,
+            mp_name: String::new(),
+            mp_addr: String::new(),
+            mp_port: MP_PORT.into(),
         }
     }
 }
@@ -219,6 +239,11 @@ impl Choices {
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
+        c.mp = on("mp", c.mp);
+        c.mp_host = own.get("mp_mode").map_or(c.mp_host, |v| v == "host");
+        c.mp_name = own.get("mp_name").cloned().unwrap_or_default();
+        c.mp_addr = own.get("mp_addr").cloned().unwrap_or_default();
+        c.mp_port = own.get("mp_port").cloned().unwrap_or(c.mp_port);
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -251,6 +276,11 @@ impl Choices {
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("extra", self.extra.as_str()),
+            ("mp", bit(self.mp)),
+            ("mp_mode", if self.mp_host { "host" } else { "join" }),
+            ("mp_name", self.mp_name.as_str()),
+            ("mp_addr", self.mp_addr.as_str()),
+            ("mp_port", self.mp_port.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
     }
@@ -324,13 +354,61 @@ impl Choices {
             set("VICTORY_FRAMEGEN_VERSION", "3");
         }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
+        if self.mp && self.mp_problem().is_none() {
+            // (Only a complete choice is passed on: with it off, or unfinished,
+            // the game's process gets no multiplayer variable at all.)
+            set("VICTORY_MP", "1");
+            set("VICTORY_MP_MODE", if self.mp_host { "host" } else { "join" });
+            set("VICTORY_MP_NAME", &self.mp_name());
+            set("VICTORY_MP_ADDR", &clean_addr(&self.mp_addr));
+            set("VICTORY_MP_PORT", &self.mp_port().to_string());
+            // Other players as 3D characters (alpha): the puppets ride on the
+            // Cheats tab's checked game functions and its ped spawn.
+            set("VICTORY_MP_PUPPETS", "1");
+            set("VICTORY_MP_SPAWNTEST", "1");
+            set("VICTORY_CHEATS", "1");
+        }
         out.extend(extra(&self.extra));
         out
+    }
+
+    /// The name sent: no control characters or `;`, at most 24 characters,
+    /// `Player` if nothing is left.
+    pub(super) fn mp_name(&self) -> String {
+        let name: String = self.mp_name.chars().filter(|c| !c.is_control() && *c != ';').take(MP_NAME_MAX).collect();
+        let name = name.trim();
+        if name.is_empty() { "Player".into() } else { name.to_owned() }
+    }
+
+    /// The port typed, or the default where it is not 1-65535.
+    pub(super) fn mp_port(&self) -> u16 {
+        self.mp_port.trim().parse::<u16>().ok().filter(|&p| p != 0).unwrap_or(MP_PORT.parse().unwrap_or(47770))
+    }
+
+    /// Why the multiplayer choice is not complete (`None`: it is).
+    pub(super) fn mp_problem(&self) -> Option<&'static str> {
+        if !self.mp_port.trim().is_empty() && self.mp_port.trim().parse::<u16>().ok().filter(|&p| p != 0).is_none() {
+            return Some("The port must be a number from 1 to 65535.");
+        }
+        let addr = clean_addr(&self.mp_addr);
+        if !self.mp_host && addr.is_empty() {
+            return Some("Type the host's address to join.");
+        }
+        if addr != self.mp_addr.trim() {
+            return Some("The address has characters an address cannot have.");
+        }
+        None
     }
 
     pub(super) fn safe(&self) -> bool {
         !self.fast && !self.stream && !self.soft && !self.gpu_opt
     }
+}
+
+/// An address as typed, without anything but a host name or IP literal's
+/// characters (letters, digits, `.`, `-`, `:`, `[`, `]`, `_`).
+fn clean_addr(text: &str) -> String {
+    text.trim().chars().filter(|c| c.is_ascii_alphanumeric() || ".-:[]_".contains(*c)).collect()
 }
 
 /// The settings typed in: `VICTORY_` names only, the rest is left out.
@@ -397,6 +475,11 @@ mod tests {
             skip_intro: true,
             prepare: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
+            mp: true,
+            mp_host: true,
+            mp_name: "Vic = 1".into(),
+            mp_addr: "192.168.1.20".into(),
+            mp_port: "5000".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
         assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");
@@ -464,5 +547,37 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn multiplayer_is_off_unless_chosen_and_complete() {
+        let none = Choices::default().settings(false);
+        assert!(none.keys().all(|k| !k.starts_with("VICTORY_MP")), "off: no variable");
+        // Joining needs an address; the choice stays out of the run until it has one.
+        let join = Choices { mp: true, ..Choices::default() };
+        assert!(join.mp_problem().is_some());
+        assert!(!join.settings(false).contains_key("VICTORY_MP"));
+        let join = Choices { mp: true, mp_addr: " 10.0.0.5 ".into(), mp_name: "  Ann;\n".into(), ..Choices::default() };
+        assert_eq!(join.mp_problem(), None);
+        let s = join.settings(false);
+        assert_eq!(s["VICTORY_MP"], "1");
+        assert_eq!(s["VICTORY_MP_MODE"], "join");
+        assert_eq!(s["VICTORY_MP_ADDR"], "10.0.0.5");
+        assert_eq!(s["VICTORY_MP_NAME"], "Ann");
+        assert_eq!(s["VICTORY_MP_PORT"], MP_PORT);
+        // Hosting needs none; a name is never empty or long.
+        let host = Choices { mp: true, mp_host: true, mp_name: "x".repeat(60), mp_port: "6000".into(), ..Choices::default() };
+        let s = host.settings(false);
+        assert_eq!((s["VICTORY_MP_MODE"].as_str(), s["VICTORY_MP_PORT"].as_str()), ("host", "6000"));
+        assert_eq!(s["VICTORY_MP_NAME"].chars().count(), 24);
+        assert_eq!(Choices { mp_name: " ".into(), ..Choices::default() }.mp_name(), "Player");
+        // Bad ports and addresses are refused, not passed on.
+        for port in ["0", "70000", "abc"] {
+            assert!(Choices { mp: true, mp_host: true, mp_port: port.into(), ..Choices::default() }.mp_problem().is_some(), "{port}");
+        }
+        assert!(Choices { mp: true, mp_addr: "a b;c".into(), ..Choices::default() }.mp_problem().is_some());
+        // Typed over everything else, as the other settings are.
+        let typed = Choices { extra: "VICTORY_MP=0".into(), ..host };
+        assert_eq!(typed.settings(false)["VICTORY_MP"], "0");
     }
 }

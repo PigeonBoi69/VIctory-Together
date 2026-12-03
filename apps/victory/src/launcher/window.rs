@@ -42,6 +42,9 @@ pub(super) const DONE: u32 = WM_APP + 1;
 const MOUSE_LEAVE: u32 = 0x2a3;
 const EXE: i32 = 100;
 const EXTRA: i32 = 101;
+const MP_NAME: i32 = 102;
+const MP_ADDR: i32 = 103;
+const MP_PORT: i32 = 104;
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -87,10 +90,11 @@ enum Tab {
     Graphics,
     Performance,
     Tools,
+    Multiplayer,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Tools];
+    const ALL: [Tab; 5] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Tools, Tab::Multiplayer];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -116,6 +120,7 @@ enum What {
     TabGraphics,
     TabPerformance,
     TabTools,
+    TabMultiplayer,
     Minimize,
     Close,
     // Home screen
@@ -147,6 +152,10 @@ enum What {
     Warm,
     WarmAll,
     ToolsLogs,
+    // Multiplayer tab (experimental)
+    MpEnable,
+    MpMode,
+    MpServer,
     // Bottom launch dock
     StatusArea,
     Play,
@@ -186,12 +195,13 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 33] = [
+const WIDGETS: [Widget; 37] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
     Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [547, 12, 136, 28] },
     Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [685, 12, 136, 28] },
+    Widget { what: What::TabMultiplayer, scope: Scope::Global, kind: Kind::Tab, label: "MULTIPLAYER", help: "Experimental: private sessions between friends.", at: [823, 12, 126, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
     // --- Home tab ---
@@ -223,6 +233,10 @@ const WIDGETS: [Widget; 33] = [
     button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
     button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
     button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 438, 240, 40], "Opens the folder where run logs and launcher output are kept."),
+    // --- Multiplayer tab (experimental) ---
+    row(What::MpEnable, Tab::Multiplayer, Kind::Switch, "Enable multiplayer (experimental)", 104, "Off by default. With it off the game starts exactly as without this tab. It only passes the settings below on to the game; see the README."),
+    row(What::MpMode, Tab::Multiplayer, Kind::Step, "Role", 146, "Host a session for friends, or join a friend's. A host needs its UDP port reachable (a port forward, or a VPN such as Tailscale)."),
+    button(What::MpServer, Scope::Tab(Tab::Multiplayer), "RUN DEDICATED SERVER", [42, 438, 300, 40], "Starts a server in its own window on the UDP port above: only the hub, not a player. Everyone then chooses Join (on this PC: address 127.0.0.1). Type list, kick or ban there."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Tools or locate the game executable.", at: [28, 572, 850, 64] },
     button(What::Play, Scope::Global, "PLAY", [896, 578, 228, 52], "Starts the game. This window comes back when it ends."),
@@ -311,6 +325,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         What::FsrVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4)),
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::MpMode => fixed(&["Join a friend", "Host a session"], usize::from(c.mp_host)),
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Threads => {
             let cpus = logical_cpus();
@@ -348,6 +363,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::FsrVersion => c.fsr4 = at == 0,
         What::FramegenVersion => c.framegen_3 = at == 1,
         What::Console => c.series_s = at == 1,
+        What::MpMode => c.mp_host = at == 1,
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Cap => {
@@ -371,6 +387,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
+        What::MpEnable => &mut c.mp,
         _ => return None,
     })
 }
@@ -685,6 +702,7 @@ fn tab_of(what: What) -> Option<Tab> {
         What::TabGraphics => Some(Tab::Graphics),
         What::TabPerformance => Some(Tab::Performance),
         What::TabTools => Some(Tab::Tools),
+        What::TabMultiplayer => Some(Tab::Multiplayer),
         _ => None,
     }
 }
@@ -901,6 +919,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         Tab::Graphics => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Tools => "Enter launches the game  \u{00b7}  Esc returns Home.",
+        Tab::Multiplayer => "Experimental. Private sessions between friends who each have their own copy.",
         Tab::Home => "",
     };
     c.text(footer_hint, [x, BOTTOM_Y - 56, w, 34], 11, 400, FAINT, DT_WORDBREAK);
@@ -933,6 +952,23 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             let (summary, scol) = cache_summary(s.cache);
             c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
             c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
+        }
+        Tab::Multiplayer => {
+            c.text("SESSION", [42, 74, 640, 22], 13, 700, INK, LINE);
+            c.text("YOUR DETAILS", [42, 192, 640, 22], 13, 700, INK, LINE);
+            for (y, label) in [(222, "Player name"), (268, if s.choices.mp_host { "Listen on (blank: all)" } else { "Host address" }), (314, "UDP port")] {
+                c.text(label, [42, y, 150, 34], 13, 400, SUBTEXT, LINE);
+                c.round_argb([200, y, 482, 34], 3, 0xff00_0000 | FIELD_RGB);
+                c.stroke_round_argb([200, y, 482, 34], 3, 1.0, BORDER_CRISP_ARGB);
+            }
+            let (note, col) = match s.choices.mp_problem() {
+                Some(why) if s.choices.mp => (why.to_owned(), AMBER),
+                _ if s.choices.mp && s.choices.mp_host => (format!("Friends join this PC's address on UDP port {}. Forward it, or use a VPN.", s.choices.mp_port()), TEAL),
+                _ if s.choices.mp => ("Ready. Nothing is sent until the game is running.".to_owned(), TEAL),
+                _ => ("Off: the game starts as it always does.".to_owned(), DIM),
+            };
+            c.text(&note, [42, 366, 640, 22], 12, 400, col, LINE);
+            c.text("Experimental. The game itself has no multiplayer; this only shares positions between friends.", [42, 392, 640, 40], 11, 400, DIM, DT_WORDBREAK);
         }
         Tab::Home => return,
     }
@@ -1223,7 +1259,7 @@ fn draw(c: &Canvas, s: &State) {
 
     match s.tab {
         Tab::Home => draw_home(c, s, a),
-        Tab::Graphics | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
+        Tab::Graphics | Tab::Performance | Tab::Tools | Tab::Multiplayer => draw_settings_stage(c, s),
     }
 
     draw_top_bar(c, s);
@@ -1277,6 +1313,12 @@ fn sync_edits(window: HWND, tab: Tab) {
         }
         if !extra.is_null() {
             ShowWindow(extra, if tab == Tab::Performance { SW_SHOW } else { SW_HIDE });
+        }
+        for id in [MP_NAME, MP_ADDR, MP_PORT] {
+            let edit = GetDlgItem(window, id);
+            if !edit.is_null() {
+                ShowWindow(edit, if tab == Tab::Multiplayer { SW_SHOW } else { SW_HIDE });
+            }
         }
     }
 }
@@ -1367,9 +1409,13 @@ pub(super) fn done(window: HWND, code: u32, job: Job) {
 /// What the window shows, with what is typed in.
 fn chosen(window: HWND) -> Choices {
     let (exe, extra) = (text(window, EXE), text(window, EXTRA));
+    let (name, addr, port) = (text(window, MP_NAME), text(window, MP_ADDR), text(window, MP_PORT));
     with(|s| {
         s.choices.exe = exe.trim().trim_matches('"').to_owned();
         s.choices.extra = extra.trim().to_owned();
+        s.choices.mp_name = name.trim().to_owned();
+        s.choices.mp_addr = addr.trim().to_owned();
+        s.choices.mp_port = port.trim().to_owned();
         s.choices.clone()
     })
     .unwrap_or_default()
@@ -1378,6 +1424,9 @@ fn chosen(window: HWND) -> Choices {
 fn show(window: HWND, c: Choices) {
     set_text(window, EXE, &c.exe);
     set_text(window, EXTRA, &c.extra);
+    set_text(window, MP_NAME, &c.mp_name);
+    set_text(window, MP_ADDR, &c.mp_addr);
+    set_text(window, MP_PORT, &c.mp_port);
     with(|s| s.choices = c);
     again(window);
 }
@@ -1517,6 +1566,7 @@ fn act(window: HWND, what: What) {
             }
             return;
         }
+        What::MpServer => return run_server(window),
         What::Shaders => vec![Job::Shaders],
         What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],
@@ -1530,6 +1580,11 @@ fn act(window: HWND, what: What) {
         _ => return,
     };
     let c = chosen(window);
+    if c.mp
+        && let Some(why) = c.mp_problem()
+    {
+        return say(window, &format!("Multiplayer is on but not complete. {why}"));
+    }
     if !Path::new(&c.exe).is_file() {
         return say(window, &format!("Choose the game's {TITLE} first (or put this program into its folder)."));
     }
@@ -1537,6 +1592,34 @@ fn act(window: HWND, what: What) {
         say(window, &format!("The settings could not be saved: {e:#}"));
     }
     start(window, jobs, c);
+}
+
+/// Starts `victory-mp-server.exe` (beside this program) in a console of
+/// its own, on the tab's port, with a bans file in the settings folder.
+fn run_server(window: HWND) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    let c = chosen(window);
+    let Some(exe) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("victory-mp-server.exe")))
+        .filter(|p| p.is_file())
+    else {
+        return say(window, "victory-mp-server.exe is not beside this program (build it with cargo build --release -p victory-mp).");
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--port").arg(c.mp_port().to_string()).creation_flags(CREATE_NEW_CONSOLE);
+    if !c.mp_name.trim().is_empty() {
+        cmd.arg("--name").arg(format!("{}'s server", c.mp_name.trim()));
+    }
+    if let Result::Ok(home) = home() {
+        let _ = std::fs::create_dir_all(&home);
+        cmd.arg("--bans").arg(home.join("mp-bans.txt"));
+    }
+    match cmd.spawn() {
+        Result::Ok(_) => status(window, &format!("Dedicated server started on UDP port {}. Players choose Join.", c.mp_port())),
+        Err(e) => say(window, &format!("The server could not start: {e}")),
+    }
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1642,6 +1725,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         WM_COMMAND if (w >> 16) as u32 == EN_CHANGE => {
             // Keep bottom bar status live as the user edits the game path.
             let id = (w & 0xffff) as i32;
+            if matches!(id, MP_NAME | MP_ADDR | MP_PORT) {
+                let typed = text(window, id).trim().to_owned();
+                with(|s| match id {
+                    MP_NAME => s.choices.mp_name = typed,
+                    MP_ADDR => s.choices.mp_addr = typed,
+                    _ => s.choices.mp_port = typed,
+                });
+                again(window);
+            }
             if id == EXE {
                 let exe = text(window, EXE);
                 with(|s| s.choices.exe = exe.trim().trim_matches('"').to_owned());
@@ -1718,6 +1810,9 @@ fn edits(window: HWND) {
     for (id, [x, y, w, h], size, hint) in [
         (EXE, [54, 117, 494, 18], 14, "game_scarlett_master.exe"),
         (EXTRA, [54, 474, 616, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
+        (MP_NAME, [212, 230, 458, 18], 14, "Player"),
+        (MP_ADDR, [212, 276, 458, 18], 14, "192.168.1.20 or a name"),
+        (MP_PORT, [212, 322, 458, 18], 14, "47770"),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
         unsafe {
@@ -1852,6 +1947,7 @@ mod tests {
             What::FramegenVersion,
             What::Cap,
             What::Console,
+            What::MpMode,
             What::Inplace,
             What::Threads,
         ] {

@@ -360,6 +360,43 @@ fn cheats_changed() {
     crate::overlay::save("cheats", if CHEATS.get() { "1" } else { "0" });
 }
 
+/// The player list at the top right (`VICTORY_MP_LIST` if set; else what the
+/// menu saved last; on by default). Only drawn while the multiplayer mod
+/// (`VICTORY_MP`) runs and has given the list. Saved when changed in the menu.
+pub(crate) static PLAYER_LIST: LiveBool = LiveBool::new("VICTORY_MP_LIST", || match std::env::var_os("VICTORY_MP_LIST") {
+    Some(v) => v != "0",
+    None => crate::overlay::saved("mp_list").is_none_or(|v| v == "1"),
+});
+
+fn player_list_changed() {
+    crate::overlay::save("mp_list", if PLAYER_LIST.get() { "1" } else { "0" });
+}
+
+/// World markers over the other players (`VICTORY_MP_MARKERS` if set; else what
+/// the menu saved; on by default). Only drawn while the multiplayer mod runs.
+pub(crate) static PLAYER_MARKERS: LiveBool = LiveBool::new("VICTORY_MP_MARKERS", || match std::env::var_os("VICTORY_MP_MARKERS") {
+    Some(v) => v != "0",
+    None => crate::overlay::saved("mp_markers").is_none_or(|v| v == "1"),
+});
+
+fn player_markers_changed() {
+    crate::overlay::save("mp_markers", if PLAYER_MARKERS.get() { "1" } else { "0" });
+}
+
+/// The vertical field of view the markers are projected with, in degrees: the
+/// game's own is not known (`VICTORY_MP_FOV` if set; else what the menu saved;
+/// else 60), so it is for lining the markers up by eye.
+pub(crate) static MARKER_FOV: LiveF32 = LiveF32::new("VICTORY_MP_FOV", || {
+    env_f32("VICTORY_MP_FOV")
+        .or_else(|| crate::overlay::saved("mp_fov").and_then(|v| v.parse().ok()))
+        .filter(|v| (20.0..=140.0).contains(v))
+        .unwrap_or(60.0)
+});
+
+fn marker_fov_changed() {
+    crate::overlay::save("mp_fov", &format!("{:.0}", MARKER_FOV.get()));
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -418,7 +455,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 30] = [
+    static ENTRIES: [Entry; 33] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -621,6 +658,27 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Shows a Cheats tab in this menu (story mode: heal, wanted level, vehicle repair, weather), made by the game's own functions on its update when you click. Off by default. Remembered for the next runs.",
             kind: Kind::Bool(&CHEATS),
             apply: Some(cheats_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Show player list",
+            description: "Multiplayer (VICTORY_MP, experimental): a list of the other players at the top right of the game, with their distance and ping. Remembered for the next runs.",
+            kind: Kind::Bool(&PLAYER_LIST),
+            apply: Some(player_list_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Show player markers",
+            description: "Multiplayer (VICTORY_MP, experimental): names and distances over the other players in the world, where the camera is known. Remembered for the next runs.",
+            kind: Kind::Bool(&PLAYER_MARKERS),
+            apply: Some(player_markers_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Marker field of view",
+            description: "The vertical field of view the player markers are placed with (degrees). The game's own is not known: turn it until a marker sits on the player.",
+            kind: number(&MARKER_FOV, 20.0, 140.0, 0, "\u{b0}"),
+            apply: Some(marker_fov_changed),
         },
         Entry {
             group: "Frame generation",

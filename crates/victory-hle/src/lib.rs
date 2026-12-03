@@ -25,10 +25,32 @@ pub use title_pump::asked as title_pump_asked;
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
+/// `VICTORY_MP_PROBE=1`: logs the player's ped so the multiplayer mod can find its position.
+#[cfg(windows)]
+mod mp_probe;
+/// `VICTORY_MP_CAMPROBE=1`: looks for the camera (candidate rotation matrices) in a run's log.
+#[cfg(windows)]
+mod mp_cam;
+/// `VICTORY_MP_CODEPROBE`: read-only questions about the game's own code, for the multiplayer mod.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod mp_code;
+/// `VICTORY_MP=1`: the multiplayer mod's game side (reads the local player,
+/// shows the others in the menu; `docs/multiplayer-plan.md`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod mp_game;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
 pub use title_settings::update_hook as title_settings_update_hook;
+
+/// What the title's ped spawn calls first (`victory_loader::spawn_hook`, with
+/// `VICTORY_MP_SPAWNTEST=1`): the multiplayer test makes its ped there, in the game's own
+/// spawn context. Must not unwind.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub extern "system" fn title_spawn_hook(_a: usize, _b: usize, _c: usize, _d: usize, saved: *mut usize) {
+    // (A panic must not unwind into the game's code.)
+    let _ = std::panic::catch_unwind(|| title_cheats::spawn_point(saved));
+}
 
 /// What the title's task-queue function calls first
 /// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with

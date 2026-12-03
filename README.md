@@ -1,13 +1,79 @@
+# VIctory Together
+
+**Alpha multiplayer for [ReVIctory](https://github.com/ReTerryDavis/ReVIctory).** Play the
+same world with friends: each player is shown in the others' games as a real 3D character
+that follows where they go, with a player list, markers, a host-or-join launcher tab and a
+dedicated server for Windows, Linux and Docker.
+
+> **Alpha.** Expect rough edges: other players move but have no walking animation yet,
+> and everyone looks like the same character. Back up your save before you play.
+>
+> **This repository contains no game files, code or assets.** You need your own copy of
+> the game. The project is not affiliated with or endorsed by the game's developer or
+> publisher.
+
+## Install (Windows, one line)
+
+Open PowerShell and run:
+
+```powershell
+irm https://raw.githubusercontent.com/PigeonBoi69/VIctory-Together/main/install.ps1 | iex
+```
+
+It finds your game folder (the one with `game_scarlett_master.exe`), puts the launcher
+(`victory.exe`) and the dedicated server into it, and adds a **VIctory Together** shortcut
+to your desktop. If it cannot find the folder it asks you; to name it yourself, run
+`$env:VT_GAME_DIR = 'D:\Games\YourGame'` first. Only the server, on a PC without the
+game: `$env:VT_SERVER_ONLY = '1'` first.
+
+## Play together
+
+1. Open **VIctory Together** (the launcher) and go to the **MULTIPLAYER** tab.
+2. Switch **Enable multiplayer** on and type your player name.
+3. Then one of:
+   - **Join a friend**: their address and UDP port (47770).
+   - **Host a session**: your friends join your address. They need to reach your UDP
+     port: forward it on your router, or use a VPN such as Tailscale or ZeroTier.
+   - **A dedicated server** that everyone joins: **RUN DEDICATED SERVER** on the same tab,
+     `run-server.bat`, or Docker (below). On the PC running it, join `127.0.0.1`.
+4. Press **PLAY**, and allow the game through Windows Firewall when asked.
+
+Walk near each other: within a few seconds, the other player appears as a character that
+follows where they go. F1 opens the in-game menu with the player list.
+
+## Dedicated server
+
+The server is only the hub (it is not a player) and needs nothing of the game:
+
+```sh
+cd server && docker compose up -d      # Docker, anywhere
+```
+
+or `victory-mp-server.exe` / `run-server.bat` on Windows, or `cargo build --release -p
+victory-mp --bin victory-mp-server` on Linux. Options, an allow list for a private server,
+bans and console commands: [server/README.md](server/README.md).
+
+## Linux
+
+A Linux launcher with the multiplayer settings is in [linux/](linux/README.md).
+
+## Building from source
+
+`cargo build --release -p victory -p victory-mp` on Windows (see the rest of this README,
+which is ReVIctory's own). The multiplayer code is `crates/victory-mp` (protocol, host,
+client, server) and `crates/victory-hle/src/mp_*.rs` plus `title_cheats.rs` (in game).
+
+---
+
+*Everything below is from [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), the
+project this is built on.*
+
 # ReVIctory
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
 runs an Xbox Series title natively on Windows from files you supply yourself. This
 fork targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady 30 fps** first,
 then for higher frame rates and a correct picture.
-
-> **This repository contains no game files, code or assets.** You need your own copy
-> of the game. The project is not affiliated with or endorsed by the game's developer
-> or publisher.
 
 - [Status](#status)
 - [Requirements](#requirements)
@@ -16,6 +82,7 @@ then for higher frame rates and a correct picture.
 - [Script options](#script-options)
 - [The portable scripts](#the-portable-scripts)
 - [The in-game overlay](#the-in-game-overlay)
+- [Multiplayer (experimental)](#multiplayer-experimental)
 - [AMD FSR upscaling and frame generation](#amd-fsr-upscaling-and-frame-generation)
 - [Streaming](#streaming)
 - [Graphics memory](#graphics-memory)
@@ -239,6 +306,61 @@ health, so a hit that kills at once still kills. Armour and infinite ammo are no
 offered. *No cheat has been confirmed to work in a logged run yet (2026-11-28).*
 
 Menu choices are saved in `%LOCALAPPDATA%\revictory\overlay.txt`.
+
+## Multiplayer (experimental)
+
+**Off by default.** The game is a single-player title with no multiplayer code; this is a
+mod that shares where each player is between friends, each with their own copy, on a LAN
+or a host they run. Plan and limits: [docs/multiplayer-plan.md](docs/multiplayer-plan.md).
+*Alpha (2026-12-03): other players are shown as rows in the F1 menu, as markers, and as a
+real 3D character that follows them (no walking animation yet).* What exists:
+
+- **Launcher, Multiplayer tab:** an enable switch, Join or Host, player name, address,
+  port (default 47770). Kept in `launcher.txt`. With it off, or unfinished (joining with
+  no address, a bad port), the game's process gets no multiplayer variable at all.
+- **Settings passed to the game** (only when on and complete): `VICTORY_MP=1`,
+  `VICTORY_MP_MODE=host|join`, `VICTORY_MP_NAME`, `VICTORY_MP_ADDR`, `VICTORY_MP_PORT`.
+  With them the layer reads the local player's position and heading from the ped (data
+  only, no game calls; offsets found from a logged `VICTORY_MP_PROBE` run) and sends it.
+  It checks the game's code that loads the ped first and does nothing if it differs.
+- **`crates/victory-mp`:** the UDP protocol, host and client, and smoothing of what
+  arrives; our own thread and sockets, no game calls. It does not change the
+  layer's network policy for the game's own traffic (loopback only).
+- **Player list** at the top right of the game while multiplayer runs: each other player
+  with distance and ping. Switch it with F1, Runtime, Overlay, "Show player list" (on
+  by default, remembered; `VICTORY_MP_LIST=0` starts it off). Not drawn at all unless
+  `VICTORY_MP` runs.
+- **Player markers** (F1, Runtime, Overlay, "Show player markers", on by default): each other
+  player is drawn as a simple figure (a car box when in a vehicle) over their position, with a
+  name and distance, only on the screen: it has no body in the game, so no collision or
+  animation beyond a stride. A far one is a dot. `VICTORY_MP_ORIGIN_HEIGHT` (default 1 m) is
+  how far the ped's own point is above its feet (a guess). An arrow at the edge points toward
+  someone out of view. Name and distance over each other player, an arrow at the screen's edge toward one out of view.
+  The camera's position and direction are read from the game (found from a logged
+  `VICTORY_MP_CAMPROBE` run; one run). *The game's field of view was not found*, so
+  "Marker field of view" (default 60 degrees, vertical) is for lining the markers up by
+  eye. Try it against the bot: `victory-mp-test serve --circle --center X,Y,Z --radius 8`
+  with your own world position (the log's multiplayer status line gives it).
+- **Experimental ped spawn** (`VICTORY_MP_SPAWNTEST=1`, Cheats tab, "EXPERIMENTAL"): makes one
+  more character of your own model 4 m in front of you with the game's own ped spawn, found with
+  `VICTORY_MP_CODEPROBE` (`docs/multiplayer-code-notes.md`). Unverified, may crash, may reach the
+  save: back it up first. It is not tied to the network yet. The button waits for the game's own next
+  pedestrian spawn (a hook in its ped spawn, installed at start) and makes the ped inside it: made from
+  a menu click instead, the game crashed (2026-12-02).
+- **`victory-mp-test`**, a headless peer to try it without a second copy of the game
+  (one copy takes about 30 GB):
+
+```powershell
+cargo run -p victory-mp --bin victory-mp-test -- serve --bind 127.0.0.1:47770 --circle
+cargo run -p victory-mp --bin victory-mp-test -- bot --addr 127.0.0.1:47770 --loss 0.2 --delay 40
+```
+
+- **`VICTORY_MP_PROBE=1`** (a diagnostic, off by default): logs the player's ped memory once a second, from a thread of its own (read only, no game calls) so the position offsets can be found from a run. `VICTORY_MP_PROBE_MS` and `VICTORY_MP_PROBE_SAMPLES` set the spacing (1000) and count (60).
+
+A host needs its UDP port reachable (a port forward, or a VPN such as Tailscale). There
+is no password yet: only share the address with people you trust. `cargo test -p
+victory-mp` runs the protocol over a simulated network with loss, duplicates and
+reordering, and over real loopback sockets.
 
 ## AMD FSR upscaling and frame generation
 
@@ -466,6 +588,8 @@ commits taken from elsewhere name the commit and its author.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title
   behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **VIctory Together** (the multiplayer addons, the dedicated server, the installer and the
+  Linux launcher) is built on ReVIctory by ReTerryDavis and the people above.
 
 ## License
 

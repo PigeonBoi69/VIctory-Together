@@ -451,6 +451,55 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    let began = std::time::Instant::now();
+    let result = submit_command(stream, command, ticket);
+    health::note(began.elapsed());
+    result
+}
+
+/// What the DSP commands cost the title's mixer thread, which runs them inline (the module
+/// comment): per 10 s, how many, how long in all and the longest. A block lasts 21 ms (1024
+/// frames), and every stream's command of a block runs one after the other in it, so a
+/// total that comes near the share of a second the mixer has is a gap in the sound.
+mod health {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_US: AtomicU64 = AtomicU64::new(0);
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub fn note(took: Duration) {
+        let us = took.as_micros() as u64;
+        CALLS.fetch_add(1, Relaxed);
+        TOTAL_US.fetch_add(us, Relaxed);
+        MAX_US.fetch_max(us, Relaxed);
+        if us > 2000 {
+            SLOW.fetch_add(1, Relaxed);
+        }
+        let Ok(mut window) = WINDOW.try_lock() else { return };
+        let since = *window.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let secs = since.elapsed().as_secs_f64();
+        *window = Some(Instant::now());
+        let (calls, total, max, slow) = (CALLS.swap(0, Relaxed), TOTAL_US.swap(0, Relaxed), MAX_US.swap(0, Relaxed), SLOW.swap(0, Relaxed));
+        if calls > 0 && std::env::var("VICTORY_AUDIO_HEALTH").map_or(true, |v| v.trim() != "0") {
+            tracing::info!(
+                calls,
+                busy_percent_of_a_core = total as f64 / 1e4 / secs,
+                max_call_ms = max as f64 / 1000.0,
+                calls_over_2_ms = slow,
+                "audio DSP commands, last 10 s: the time the title's mixer thread spent in them"
+            );
+        }
+    }
+}
+
+fn submit_command(stream: *mut Stream, command: *const Command, ticket: *mut u32) -> HRESULT {
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

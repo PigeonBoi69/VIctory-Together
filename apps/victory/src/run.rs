@@ -375,6 +375,16 @@ pub fn run(
         // hook is a function of ours of that signature that does not unwind.
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
+    // The multiplayer mod's test ped is made inside the game's own ped spawn
+    // (VICTORY_MP_SPAWNTEST=1, off without it): that function calls ours first.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn(usize, usize, usize, usize, *mut usize) = victory_hle::title_spawn_hook;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the hook is a
+        // function of ours of that signature that does not unwind.
+        unsafe { victory_loader::spawn_hook::apply_asked(image.base(), size, hook as usize) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]

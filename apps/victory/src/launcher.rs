@@ -342,7 +342,18 @@ fn toml_names_fidelityfx(dir: &Path) -> bool {
 /// Environment for a child job: inherits non-`VICTORY_*` variables plus path
 /// variables, then applies the chosen launch settings.
 fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u64) -> Result<BTreeMap<String, (String, String)>> {
-    const PATHS: [&str; 4] = ["VICTORY_CONFIG", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_FIDELITYFX_DIR"];
+    // Paths, and the audio debugging aids (the recording of what the title plays, the XMA
+    // priority and health switches), which a run is started with from a shell and which change
+    // nothing about the game when unset.
+    const PATHS: [&str; 7] = [
+        "VICTORY_CONFIG",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_DATA_DIR",
+        "VICTORY_FIDELITYFX_DIR",
+        "VICTORY_AUDIO_CAPTURE",
+        "VICTORY_AUDIO_PRIORITY",
+        "VICTORY_AUDIO_HEALTH",
+    ];
     let mut env = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy().into_owned();
@@ -680,6 +691,97 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
         let exe = std::env::current_exe()?;
         run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
     }
+}
+
+const LAUNCH_USAGE: &str = "victory launch [--game PATH] [--prepare | --no-prepare]
+               [--mp off|join|host] [--name NAME] [--addr ADDRESS] [--port PORT]
+               [--extra \"VICTORY_X=1; VICTORY_Y=2\"] [--print-env]
+
+What the launcher's PLAY does, without its window: the choices kept by the
+launcher (launcher.txt), changed by the options given (and kept), then the
+shader translation and warming when chosen, then the game. For launchers of
+other systems (the Linux one runs it under Proton or Wine).";
+
+/// `victory launch ...` (see [`LAUNCH_USAGE`]); the exit code is the first
+/// failed step's.
+pub(crate) fn launch(args: &[String]) -> Result<i32> {
+    let mut c = kept();
+    let (mut prepare, mut print_env) = (None, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().cloned().with_context(|| format!("{arg} needs a value
+
+{LAUNCH_USAGE}"));
+        match arg.as_str() {
+            "--game" => c.exe = value()?,
+            "--prepare" => prepare = Some(true),
+            "--no-prepare" => prepare = Some(false),
+            "--mp" => match value()?.as_str() {
+                "off" => c.mp = false,
+                "join" => (c.mp, c.mp_host) = (true, false),
+                "host" => (c.mp, c.mp_host) = (true, true),
+                other => anyhow::bail!("--mp is off, join or host, not `{other}`"),
+            },
+            "--name" => c.mp_name = value()?,
+            "--addr" => c.mp_addr = value()?,
+            "--port" => c.mp_port = value()?,
+            "--extra" => c.extra = value()?,
+            "--print-env" => print_env = true,
+            "-h" | "--help" => {
+                println!("{LAUNCH_USAGE}");
+                return Ok(0);
+            }
+            other => anyhow::bail!("unknown option `{other}`
+
+{LAUNCH_USAGE}"),
+        }
+    }
+    if c.mp
+        && let Some(why) = c.mp_problem()
+    {
+        anyhow::bail!("Multiplayer is on but not complete. {why}");
+    }
+    let game = PathBuf::from(&c.exe);
+    let dir = game
+        .parent()
+        .filter(|_| game.is_file())
+        .with_context(|| format!("The game's {TITLE} was not found: give --game PATH, or put victory.exe in its folder."))?
+        .to_owned();
+    let home = home()?;
+    std::fs::create_dir_all(home.join("logs"))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let here = here();
+    if print_env {
+        for (k, v) in job_env(Job::Play, &c, &dir, &home, &here, stamp)?.values() {
+            println!("{k}={v}");
+        }
+        return Ok(0);
+    }
+    keep(&c)?;
+    let jobs = if prepare.unwrap_or(c.prepare) { vec![Job::Shaders, Job::Warm, Job::Play] } else { vec![Job::Play] };
+    for job in jobs {
+        println!("== {} ==", job.name());
+        let env = job_env(job, &c, &dir, &home, &here, stamp)?;
+        let mut cmd = if job == Job::Play {
+            play_command(&c, &game, &env, &here)?
+        } else {
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args(job.arguments()).env_clear();
+            for (k, v) in env.values() {
+                cmd.env(k, v);
+            }
+            if !here.as_os_str().is_empty() {
+                cmd.current_dir(&here);
+            }
+            cmd
+        };
+        let code = cmd.status().with_context(|| format!("{} could not be started", job.name()))?.code().unwrap_or(-1);
+        if code != 0 {
+            println!("{} ended with {code}", job.name());
+            return Ok(code);
+        }
+    }
+    Ok(0)
 }
 
 /// Keeps what the window shows. (What the game's menu saved meanwhile is read

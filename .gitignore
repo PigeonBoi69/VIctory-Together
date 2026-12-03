@@ -76,3 +76,6 @@
 Thumbs.db
 .DS_Store
 /.claude
+
+# Docker server data (bans, allow list)
+server/data/
