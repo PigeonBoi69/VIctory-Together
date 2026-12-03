@@ -159,6 +159,7 @@ enum What {
     MpEnable,
     MpMode,
     MpServer,
+    MpSharedSave,
     // Bottom launch dock
     StatusArea,
     Play,
@@ -198,7 +199,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 39] = [
+const WIDGETS: [Widget; 40] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -242,6 +243,7 @@ const WIDGETS: [Widget; 39] = [
     row(What::MpEnable, Tab::Multiplayer, Kind::Switch, "Enable multiplayer (experimental)", 104, "Off by default. With it off the game starts exactly as without this tab. It only passes the settings below on to the game; see the README."),
     row(What::MpMode, Tab::Multiplayer, Kind::Step, "Role", 146, "Host a session for friends, or join a friend's. A host needs its UDP port reachable (a port forward, or a VPN such as Tailscale)."),
     button(What::MpServer, Scope::Tab(Tab::Multiplayer), "RUN DEDICATED SERVER", [42, 438, 300, 40], "Starts a server in its own window on the UDP port above: only the hub, not a player. Everyone then chooses Join (on this PC: address 127.0.0.1). Type list, kick or ban there."),
+    row(What::MpSharedSave, Tab::Multiplayer, Kind::Switch, "Use the server's shared save", 486, "Joining a dedicated server: PLAY first takes the session's save from it, so everyone plays the same story (your own saves are packed into the backups first), and the game sends each of its saves back. Off: your own save."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Tools or locate the game executable.", at: [28, 572, 850, 64] },
     button(What::Play, Scope::Global, "PLAY", [896, 578, 228, 52], "Starts the game. This window comes back when it ends."),
@@ -393,6 +395,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
         What::MpEnable => &mut c.mp,
+        What::MpSharedSave => &mut c.mp_shared_save,
         _ => return None,
     })
 }

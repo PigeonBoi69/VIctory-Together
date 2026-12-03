@@ -16,7 +16,7 @@ command, it works from the terminal:
     victory-together update          the newest release (and, with xmem, its build)
     victory-together --help
 
-play's options: --game DIR, --engine xmem|revictory, --xmem DIR (your VIctory xmem
+play's options: --shared-save on|off, --game DIR, --engine xmem|revictory, --xmem DIR (your VIctory xmem
 folder with the multiplayer addons; sets --engine xmem), --runner proton|wine|PATH, --mp off|join|host,
 --name NAME, --addr ADDRESS, --port PORT, --prepare / --no-prepare,
 --extra "VICTORY_X=1; VICTORY_Y=2".
@@ -59,6 +59,9 @@ DEFAULTS = {
     "mp_name": "",
     "mp_addr": "",
     "mp_port": str(DEFAULT_PORT),
+    # Joining a dedicated server: play on its shared save (taken before the game starts,
+    # sent back by the game after each save).
+    "mp_shared_save": True,
     "server_port": str(DEFAULT_PORT),
     "server_name": "VIctory Together server",
     "tab": "0",
@@ -183,6 +186,8 @@ def mp_settings(s):
            ("VICTORY_MP_PUPPETS", "1"), ("VICTORY_MP_SPAWNTEST", "1"), ("VICTORY_CHEATS", "1")]
     if s["mp_addr"].strip():
         out.append(("VICTORY_MP_ADDR", s["mp_addr"].strip()))
+    if s["mp_role"] == "join" and s["mp_shared_save"]:
+        out.append(("VICTORY_MP_SHARED_SAVE", "1"))
     return out
 
 
@@ -221,7 +226,7 @@ def play_command(s):
             args += ["--addr", s["mp_addr"].strip()]
     else:
         args += ["--mp", "off"]
-    args += ["--extra", s["extra"]]
+    args += ["--extra", s["extra"], "--shared-save", "on" if s["mp_shared_save"] else "off"]
     env = dict(os.environ)
     os.makedirs(PREFIX, exist_ok=True)
     # The game's data (and so its saves) in a known place, for the SAVES tab.
@@ -386,6 +391,51 @@ def pack_import(path, s):
     return info, backup
 
 
+def fetch_shared_save(host, port, timeout=8):
+    """The server's shared save (the bytes of a save pack), None when it has none yet."""
+    import socket
+    with socket.create_connection((host, int(port)), timeout=timeout) as c:
+        c.settimeout(20)
+        c.sendall(b"VTS1 GET\n")
+        f = c.makefile("rb")
+        line = f.readline(200).decode("ascii", "replace").strip()
+        if line == "NONE":
+            return None
+        if not line.startswith("OK "):
+            raise RuntimeError(f"an odd answer from the server: {line}")
+        n = int(line[3:])
+        if n > 64 << 20:
+            raise RuntimeError("the server's save is too big")
+        data = f.read(n)
+        if len(data) != n:
+            raise RuntimeError("the server's save came short")
+        return data
+
+
+def take_shared_save(s, say):
+    """Joining with the shared save on (xmem: the launcher does it; victory.exe launch does it
+    for the ReVIctory engine): the server's save in place of the player's own."""
+    if not (s["mp"] and s["mp_role"] == "join" and s["mp_shared_save"] and s["engine"] == "xmem"):
+        return
+    try:
+        data = fetch_shared_save(s["mp_addr"].strip(), s["mp_port"])
+    except (OSError, RuntimeError, ValueError) as e:
+        say(f"The server's shared save could not be reached ({e}); playing on your own save.")
+        return
+    if data is None:
+        say("The server has no shared save yet: you start on your own, and the game sends it yours.")
+        return
+    tmp = os.path.join(DATA_DIR, "shared-save.zip")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(tmp, "wb") as f:
+        f.write(data)
+    try:
+        info, backup = pack_import(tmp, s)
+        say(f"Took the server's shared save ({info['files']} files, made {info['made']})." + (f" Your own saves: {backup}" if backup else ""))
+    except Exception as e:  # noqa: BLE001 (said to the user)
+        say(f"The server's shared save could not be loaded ({e}); playing on your own save.")
+
+
 def game_running():
     try:
         out = subprocess.run(["pgrep", "-f", "victory.exe"], capture_output=True, text=True).stdout
@@ -485,6 +535,8 @@ def cli_play(argv):
         elif a == "--xmem":
             s["xmem_dir"] = os.path.abspath(os.path.expanduser(val())); i += 1
             s["engine"] = "xmem"
+        elif a == "--shared-save":
+            s["mp_shared_save"] = val() != "off"; i += 1
         elif a == "--extra":
             s["extra"] = val(); i += 1
         elif a == "--prepare":
@@ -498,6 +550,7 @@ def cli_play(argv):
     if why:
         sys.exit(why)
     save(s)
+    take_shared_save(s, print)
     cmd, env = play_command(s)
     print("Running:", " ".join(cmd), flush=True)
     log = log_path("play")
@@ -719,6 +772,7 @@ def gui():
     addr_label.grid(row=3, column=0, sticky="w", pady=4)
     ttk.Entry(mp, textvariable=v["mp_addr"]).grid(row=3, column=1, sticky="we", pady=4)
     row(mp, 4, "UDP port", ttk.Entry(mp, textvariable=v["mp_port"], width=8))
+    ttk.Checkbutton(mp, text="Use the server's shared save (joining a dedicated server)", variable=v["mp_shared_save"]).grid(row=11, column=0, columnspan=2, sticky="w", pady=(10, 0))
     mp_note = ttk.Label(mp, text="", style="Dim.TLabel", wraplength=560)
     mp_note.grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 14))
 
@@ -811,6 +865,7 @@ def gui():
             messagebox.showwarning(APP, why)
             return
         save(s)
+        take_shared_save(s, out)
         cmd, env = play_command(s)
         out("$ " + " ".join(cmd))
         try:

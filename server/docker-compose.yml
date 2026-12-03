@@ -19,6 +19,8 @@ services:
     restart: unless-stopped
     ports:
       - "47770:47770/udp"
+      # The shared game save (TCP, same number):
+      - "47770:47770/tcp"
     environment:
       MP_SERVER_NAME: "VIctory server"
       MP_MAX_PLAYERS: "8"

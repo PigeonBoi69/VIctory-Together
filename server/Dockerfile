@@ -27,6 +27,7 @@ ENV MP_PORT=47770 \
     MP_SERVER_NAME="VIctory server" \
     MP_MAX_PLAYERS=8 \
     MP_BANS=/data/bans.txt \
-    MP_STATUS_SECS=300
-EXPOSE 47770/udp
+    MP_STATUS_SECS=300 \
+    MP_SAVE=/data/world-save.zip
+EXPOSE 47770/udp 47770/tcp
 ENTRYPOINT ["victory-mp-server"]

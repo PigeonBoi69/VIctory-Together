@@ -846,11 +846,11 @@ dependencies = [
  "victory-game",
  "victory-hle",
  "victory-loader",
+ "victory-mp",
  "victory-pe",
  "victory-shader",
  "walkdir",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -933,8 +933,11 @@ dependencies = [
 name = "victory-mp"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
+ "zlib-rs",
 ]
 
 [[package]]

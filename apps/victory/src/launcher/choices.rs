@@ -116,6 +116,9 @@ pub(super) struct Choices {
     pub mp_addr: String,
     /// The UDP port, as typed.
     pub mp_port: String,
+    /// Joining: play on the server's shared save (taken before the game starts, sent
+    /// back after each save) instead of your own.
+    pub mp_shared_save: bool,
 }
 
 /// The UDP port a session uses unless another is typed.
@@ -190,6 +193,7 @@ impl Default for Choices {
             mp_name: String::new(),
             mp_addr: String::new(),
             mp_port: MP_PORT.into(),
+            mp_shared_save: true,
         }
     }
 }
@@ -244,6 +248,7 @@ impl Choices {
         c.mp_name = own.get("mp_name").cloned().unwrap_or_default();
         c.mp_addr = own.get("mp_addr").cloned().unwrap_or_default();
         c.mp_port = own.get("mp_port").cloned().unwrap_or(c.mp_port);
+        c.mp_shared_save = on("mp_shared_save", c.mp_shared_save);
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -281,6 +286,7 @@ impl Choices {
             ("mp_name", self.mp_name.as_str()),
             ("mp_addr", self.mp_addr.as_str()),
             ("mp_port", self.mp_port.as_str()),
+            ("mp_shared_save", bit(self.mp_shared_save)),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
     }
@@ -359,6 +365,9 @@ impl Choices {
             // the game's process gets no multiplayer variable at all.)
             set("VICTORY_MP", "1");
             set("VICTORY_MP_MODE", if self.mp_host { "host" } else { "join" });
+            if !self.mp_host && self.mp_shared_save {
+                set("VICTORY_MP_SHARED_SAVE", "1");
+            }
             set("VICTORY_MP_NAME", &self.mp_name());
             set("VICTORY_MP_ADDR", &clean_addr(&self.mp_addr));
             set("VICTORY_MP_PORT", &self.mp_port().to_string());
@@ -407,7 +416,7 @@ impl Choices {
 
 /// An address as typed, without anything but a host name or IP literal's
 /// characters (letters, digits, `.`, `-`, `:`, `[`, `]`, `_`).
-fn clean_addr(text: &str) -> String {
+pub(super) fn clean_addr(text: &str) -> String {
     text.trim().chars().filter(|c| c.is_ascii_alphanumeric() || ".-:[]_".contains(*c)).collect()
 }
 
@@ -480,6 +489,7 @@ mod tests {
             mp_name: "Vic = 1".into(),
             mp_addr: "192.168.1.20".into(),
             mp_port: "5000".into(),
+            mp_shared_save: false,
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
         assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");

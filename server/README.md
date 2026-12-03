@@ -14,6 +14,20 @@ For players outside your home network, forward **UDP 47770** on the router
 to the machine that runs the server, or use a VPN such as Tailscale or
 ZeroTier.
 
+## The shared save
+
+The server keeps the session's **shared game save**, so everyone plays the same story
+instead of their own. With **Use the server's shared save** on (the launcher's
+MULTIPLAYER tab, on by default when joining), PLAY first takes the server's save in place
+of yours (yours is packed into the launcher's backups folder first, so LOAD SAVE brings
+it back), and while you play, the game sends each save it writes back to the server; the
+newest is kept. Someone who joins later starts from there.
+
+It goes over **TCP** on the same port number (47770), so forward TCP 47770 as well as
+UDP for players outside your network. Only a player who is in the session may send a
+save, and only a real save pack is kept. The file is `world-save.zip` in the server's
+folder (`/data` in Docker; `--save FILE` or `MP_SAVE` to choose, `off` to turn it off).
+
 ## Docker (recommended for an always-on server)
 
 From this folder:
@@ -36,6 +50,7 @@ Settings go in `docker-compose.yml` as environment variables:
 | `MP_ALLOW` | | A file of IP addresses; when set, only they may join |
 | `MP_BANS` | `/data/bans.txt` | IP addresses turned away (`ban <id>` adds to it) |
 | `MP_STATUS_SECS` | `300` | How often a status line is logged (0: never) |
+| `MP_SAVE` | `/data/world-save.zip` | The shared save's file (`off`: none) |
 
 The `data` folder beside the compose file is the container's `/data`, so
 `data/allow.txt` and `data/bans.txt` live there. Both are read again when
@@ -46,7 +61,7 @@ Without compose:
 
 ```sh
 docker build -f server/Dockerfile -t victory-mp-server .     # from the repository root
-docker run -d --name victory-mp -p 47770:47770/udp -v "$PWD/data:/data" victory-mp-server
+docker run -d --name victory-mp -p 47770:47770/udp -p 47770:47770/tcp -v "$PWD/data:/data" victory-mp-server
 ```
 
 ## Windows

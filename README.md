@@ -53,6 +53,14 @@ What is shared between players:
   gets the same stars, so the police come for both (`VICTORY_MP_SHARED_WANTED=0` turns that
   off; `VICTORY_MP_WORLD=0` turns off clock and weather sharing).
 
+## One story for everyone: the shared server save
+
+A dedicated server keeps the session's save. With **Use the server's shared save** on (the
+MULTIPLAYER tab; on by default when joining), PLAY first takes the server's save in place of
+yours (yours is backed up first), and your game sends each save back to the server, so
+whoever joins next continues from where the group got to. Forward **TCP** 47770 as well as
+UDP. See [server/README.md](server/README.md).
+
 ## Game saves: back up, share, skip ahead
 
 **GAME & TOOLS** tab: **BACK UP SAVE** packs your saves into one `.zip`; **LOAD SAVE** loads

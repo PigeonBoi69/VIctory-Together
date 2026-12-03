@@ -290,6 +290,36 @@ pub(super) fn data_dir() -> PathBuf {
     })
 }
 
+/// Joining with the shared save on: the server's shared save in place of the player's own
+/// (their saves packed into the backups first). What happened, in words; `None`: not asked.
+fn take_shared_save(c: &Choices) -> Option<String> {
+    use std::net::ToSocketAddrs;
+    if !(c.mp && !c.mp_host && c.mp_shared_save) {
+        return None;
+    }
+    let addr = choices::clean_addr(&c.mp_addr);
+    let server = match (addr.as_str(), c.mp_port()).to_socket_addrs().ok().and_then(|mut a| a.next()) {
+        Some(s) => s,
+        None => return Some(format!("The server's address {addr} could not be found; playing on your own save.")),
+    };
+    Some(match victory_mp::saves::fetch(server, std::time::Duration::from_secs(8)) {
+        Ok(None) => "The server has no shared save yet: you start on your own, and the game sends it yours.".to_owned(),
+        Ok(Some(bytes)) => {
+            let backups = home().map(|h| h.join("backups")).unwrap_or_else(|_| data_dir().join("backups"));
+            match victory_mp::savepack::import_bytes(&bytes, &data_dir(), &backups) {
+                Ok(done) => format!(
+                    "Took the server's shared save ({} files, made {}).{}",
+                    done.info.files,
+                    done.info.made,
+                    done.backup.map(|b| format!(" Your own saves: {}", b.display())).unwrap_or_default()
+                ),
+                Err(e) => format!("The server's shared save could not be loaded ({e:#}); playing on your own save."),
+            }
+        }
+        Err(e) => format!("The server's shared save could not be reached ({e:#}); playing on your own save."),
+    })
+}
+
 /// The folder this executable is in.
 fn here() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
@@ -690,6 +720,10 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
     let env = job_env(job, c, dir, &home, &here, stamp)?;
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
+        if let Some(said) = take_shared_save(c) {
+            window::status(window, &said);
+            let _ = std::fs::write(home.join("logs").join("shared-save.txt"), &said);
+        }
         let mut cmd = play_command(c, game, &env, &here)?;
         let out = std::fs::File::create(&log_path)?;
         cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
@@ -704,7 +738,7 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
 
 const LAUNCH_USAGE: &str = "victory launch [--game PATH] [--prepare | --no-prepare]
                [--mp off|join|host] [--name NAME] [--addr ADDRESS] [--port PORT]
-               [--extra \"VICTORY_X=1; VICTORY_Y=2\"] [--print-env]
+               [--extra \"VICTORY_X=1; VICTORY_Y=2\"] [--shared-save on|off] [--print-env]
 
 What the launcher's PLAY does, without its window: the choices kept by the
 launcher (launcher.txt), changed by the options given (and kept), then the
@@ -735,6 +769,7 @@ pub(crate) fn launch(args: &[String]) -> Result<i32> {
             "--addr" => c.mp_addr = value()?,
             "--port" => c.mp_port = value()?,
             "--extra" => c.extra = value()?,
+            "--shared-save" => c.mp_shared_save = value()? != "off",
             "--print-env" => print_env = true,
             "-h" | "--help" => {
                 println!("{LAUNCH_USAGE}");
@@ -770,6 +805,11 @@ pub(crate) fn launch(args: &[String]) -> Result<i32> {
     let jobs = if prepare.unwrap_or(c.prepare) { vec![Job::Shaders, Job::Warm, Job::Play] } else { vec![Job::Play] };
     for job in jobs {
         println!("== {} ==", job.name());
+        if job == Job::Play
+            && let Some(said) = take_shared_save(&c)
+        {
+            println!("{said}");
+        }
         let env = job_env(job, &c, &dir, &home, &here, stamp)?;
         let mut cmd = if job == Job::Play {
             play_command(&c, &game, &env, &here)?
