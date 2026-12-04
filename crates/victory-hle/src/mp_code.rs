@@ -396,6 +396,11 @@ enum Query {
     Tasks(u32),
     /// Every ped within this many metres of the player: where it is, and its task trees.
     TasksNear(u32),
+    /// Where in the code these bytes are (`??`: any byte).
+    Find(Vec<Option<u8>>),
+    /// Where in the process's writable memory these bytes are (`None`: the camera's right and
+    /// forward rows, read now), with the bytes around each place.
+    Scan(Option<Vec<u8>>),
 }
 
 fn parse_queries(text: &str) -> Vec<Query> {
@@ -465,6 +470,14 @@ fn parse_queries(text: &str) -> Vec<Query> {
                     out.push(Query::Mem(a, n.min(0x1000)));
                 }
             }
+            "find" if !rest.is_empty() => {
+                let pat: Vec<Option<u8>> = rest.iter().map(|b| u8::from_str_radix(b, 16).ok()).collect();
+                if pat.first().is_some_and(Option::is_some) {
+                    out.push(Query::Find(pat));
+                }
+            }
+            "scan" if !rest.is_empty() => out.push(Query::Scan(Some(rest.iter().filter_map(|b| u8::from_str_radix(b, 16).ok()).collect()))),
+            "camscan" => out.push(Query::Scan(None)),
             "strings" if !rest.is_empty() => out.push(Query::Strings(rest.join(" "))),
             "rtti" if !rest.is_empty() => out.push(Query::Rtti(rest.join(" "))),
             _ => {}
@@ -689,6 +702,66 @@ fn tasks_near(img: &Image, radius: f32, log: &mut Log) {
     }
 }
 
+/// The camera object's matrix (as the multiplayer mod reads it: `[+0xabbe2e8]+0x90`).
+const CAMERA_AT: usize = 0xabb_e2e8;
+const CAMERA_MATRIX: usize = 0x90;
+
+/// Every place in the process's committed read-write memory holding `pat` (the camera's right
+/// and forward rows when `None`), with 0x40 bytes before and 0x100 after each.
+fn scan(img: &Image, pat: Option<&[u8]>, log: &mut Log) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    let word = |a: usize| read(a, 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize);
+    let (pat, source) = match pat {
+        Some(p) if p.len() >= 4 => (p.to_vec(), 0),
+        Some(_) => return,
+        None => {
+            let Some(cam) = word(img.base + CAMERA_AT) else { return };
+            let at = cam + CAMERA_MATRIX;
+            let Some(right) = read(at, 12) else { return };
+            let Some(fwd) = read(at + 0x10, 12) else { return };
+            (right.into_iter().chain([0u8; 4]).chain(fwd).collect(), at)
+        }
+    };
+    let began = Instant::now();
+    let mut hits: Vec<usize> = Vec::new();
+    let mut at = 0x10000usize;
+    let mut scanned = 0usize;
+    while at < 0x7fff_0000_0000 && hits.len() < 40 && began.elapsed() < Duration::from_secs(20) {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: VirtualQuery fills `info` for the region at `at` of this process.
+        if unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, size) = (info.BaseAddress as usize, info.RegionSize);
+        if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE && size <= 0x4000_0000 {
+            let mut off = 0usize;
+            while off < size {
+                let n = (size - off).min(0x10_0000);
+                if let Some(b) = read(start + off, n + if off + n < size { pat.len() - 1 } else { 0 }) {
+                    for (i, w) in b.windows(pat.len()).enumerate() {
+                        if w == &pat[..] && start + off + i != source {
+                            hits.push(start + off + i);
+                        }
+                    }
+                    scanned += n;
+                }
+                off += n;
+            }
+        }
+        at = start + size.max(0x1000);
+    }
+    log.say(format!("scan {} ({} bytes; source {source:#x}): {} places in {} MB, {:.1} s", pat.iter().map(|b| format!("{b:02x}")).collect::<String>(), pat.len(), hits.len(), scanned >> 20, began.elapsed().as_secs_f32()));
+    for h in hits.into_iter().take(24) {
+        log.say(format!("  at {h:#x}"));
+        if let Some(b) = read(h - 0x40, 0x140) {
+            for (i, row) in b.chunks(32).enumerate() {
+                let words: Vec<String> = row.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect();
+                log.say(format!("    {:+5}: {}", i as isize * 32 - 0x40, words.join(" ")));
+            }
+        }
+    }
+}
+
 fn run_queries(img: &Image, queries: &[Query], log: &mut Log) {
     // A `vtof` is an `xref` of the vtable it finds.
     let mut expanded: Vec<Query> = Vec::new();
@@ -764,6 +837,23 @@ fn run_queries(img: &Image, queries: &[Query], log: &mut Log) {
             Query::Ecs(id, n) => ecs(img, *id, *n, log),
             Query::Tasks(id) => tasks(img, *id, log),
             Query::TasksNear(r) => tasks_near(img, *r as f32, log),
+            Query::Find(pat) => {
+                let mut at: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                for s in img.sections.iter().filter(|s| s.exec) {
+                    img.walk(s, &mut |rva0, bytes, _| {
+                        for (i, w) in bytes.windows(pat.len()).enumerate() {
+                            if pat.iter().zip(w).all(|(p, b)| p.is_none_or(|p| p == *b)) {
+                                at.insert(rva0 + i as u32);
+                            }
+                        }
+                    });
+                }
+                log.say(format!("find {}: {} places", pat.iter().map(|b| b.map_or("??".to_owned(), |b| format!("{b:02x}"))).collect::<Vec<_>>().join(" "), at.len()));
+                for a in at.into_iter().take(HITS_MAX) {
+                    log.say(format!("  at {}", fmt_fn(img, a)));
+                }
+            }
+            Query::Scan(pat) => scan(img, pat.as_deref(), log),
             Query::Mem(a, n) => match read(*a, *n / 8 * 8) {
                 None => log.say(format!("mem {a:#x}: not readable")),
                 Some(b) => {

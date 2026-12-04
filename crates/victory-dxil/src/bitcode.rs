@@ -11,12 +11,12 @@ pub mod census;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub struct Ty(u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
 /// [`census`], nothing else reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tag {
+pub enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
     Guard,
     /// An index clamp the translation adds (the console has none).
@@ -29,6 +29,7 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -41,7 +42,7 @@ enum TypeDef {
 /// A value: a global variable, a function, a module constant, or an
 /// instruction result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum V {
+pub enum V {
     Global(u32),
     Func(u32),
     Const(u32),
@@ -65,6 +66,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -72,7 +74,7 @@ enum Const {
 
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bin {
+pub enum Bin {
     Add = 0,
     Sub = 1,
     Mul = 2,
@@ -89,7 +91,7 @@ pub(crate) enum Bin {
 
 /// `atomicrmw` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rmw {
+pub enum Rmw {
     Xchg = 0,
     Add = 1,
     Sub = 2,
@@ -103,7 +105,7 @@ pub(crate) enum Rmw {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Cast {
+pub enum Cast {
     Trunc = 0,
     ZExt = 1,
     SExt = 2,
@@ -111,11 +113,16 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    // Kept for LLVM bitcode opcode completeness; f32->f16 uses dx.op.legacyF32ToF16
+    // (`f16_result` / `f16_toward_zero`) to match RDNA rounding/overflow semantics.
+    #[allow(dead_code)]
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
-pub(crate) mod pred {
+pub mod pred {
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -171,10 +178,12 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    /// LLVM 3.7 `FastMathFlags` for float `Op::Bin` (0 = strict IEEE).
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Term {
+pub enum Term {
     Br(usize),
     CondBr(V, usize, usize),
     Ret,
@@ -189,7 +198,7 @@ struct Block {
 
 /// Function attributes of a `dx.op` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Attr {
+pub enum Attr {
     ReadNone = 1,
     NoUnwind = 2,
     ReadOnly = 3,
@@ -206,7 +215,7 @@ struct Func {
 
 /// A metadata node operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Md(u32);
+pub struct Md(u32);
 
 enum MdDef {
     Str(String),
@@ -215,7 +224,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
-pub(crate) struct Module {
+pub struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -233,10 +242,14 @@ pub(crate) struct Module {
     /// `VICTORY_LEGACY_MUL=late` or `data`) whose tests the clean-up drops
     /// for factors it finds finite once every join is known
     /// (`opt::Module::legacy`).
-    pub(crate) legacy: std::collections::HashSet<u32>,
+    pub legacy: std::collections::HashSet<u32>,
     /// With [`Module::legacy`]: what the program reads is taken to be finite
     /// (`Module::finite_data`).
-    pub(crate) finite_reads: bool,
+    pub finite_reads: bool,
+    /// Optional fast-math flags applied when legacy NaN guards are simplified.
+    pub fast_math: u8,
+    /// Optional float32 denormal mode string for the entry function's attribute group.
+    pub f32_denorm: Option<&'static str>,
     /// [`Module::nonfinite`], made once the joins are complete.
     nonfinite_cache: Option<Vec<bool>>,
 }
@@ -257,6 +270,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -308,6 +324,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -434,7 +454,7 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags: 0 });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -443,6 +463,20 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let v = self.bin(block, op, a, b);
+        if flags != 0 {
+            self.set_flags(v, flags);
+        }
+        v
+    }
+
+    pub fn set_flags(&mut self, v: V, flags: u8) {
+        if let V::Inst(i) = v {
+            self.insts[i as usize].flags = flags;
+        }
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -478,6 +512,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -581,7 +616,7 @@ impl Module {
 
         // Attribute groups 1-4 and one list per group; 5 the entry's float
         // denormal mode when one is asked for ([`super::f32_denorm`]).
-        let denorm = super::f32_denorm();
+        let denorm = self.f32_denorm;
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -616,6 +651,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -712,6 +748,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
@@ -878,7 +915,15 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

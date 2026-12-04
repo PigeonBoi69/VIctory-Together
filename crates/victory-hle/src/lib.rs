@@ -38,6 +38,8 @@ mod mp_code;
 /// shows the others in the menu; `docs/multiplayer-plan.md`).
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod mp_game;
+pub mod bench;
+pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
@@ -52,13 +54,32 @@ pub extern "system" fn title_spawn_hook(_a: usize, _b: usize, _c: usize, _d: usi
     let _ = std::panic::catch_unwind(|| title_cheats::spawn_point(saved));
 }
 
+/// Installs the live Vignette and Depth of Field PostFX hooks on the title
+/// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,
+/// `VICTORY_DOF`, persisted in `overlay.txt`).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn install_postfx(base: usize, size: usize) {
+    let (vignette, dof) = victory_gpu::overlay::feed::set_postfx_callback(|v, d| {
+        victory_loader::postfx::set_vignette(v);
+        victory_loader::postfx::set_dof(d);
+    });
+    // SAFETY: forwarded from caller.
+    unsafe { victory_loader::postfx::apply_asked(base, size, vignette, dof) };
+}
+
 /// What the title's task-queue function calls first
 /// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with
 /// the game's queues. Must not unwind.
 #[cfg(windows)]
 pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
     #[cfg(target_arch = "x86_64")]
-    title_cheats::queue_point(phase, closure);
+    {
+        title_cheats::queue_point(phase, closure);
+        bench::queue_point();
+    }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (phase, closure);
 }
@@ -83,6 +104,9 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// Surgical recompilation memory classification & periodic telemetry bridge.
+#[cfg(windows)]
+pub use victory_gpu::recomp_mem;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

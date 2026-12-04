@@ -202,8 +202,8 @@ static WAITING: Bits = Bits::new();
 /// making the answers of the guards and the stamps into one ([`merge`], an
 /// ordered map of both, made and taken apart each time) took 4.8 ms more.
 /// Only "no" is answered without the lock: "yes" goes on as before.
-fn bits_first() -> bool {
-    crate::toggled!("VICTORY_SOFT_BITS")
+const fn bits_first() -> bool {
+    true
 }
 
 /// Ranges of more pages than this are not looked at by the bits (the whole
@@ -961,11 +961,45 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
+    if bits_first() && (STAMPED.word(page / 64) & (1u64 << (page % 64))) == 0 {
+        return None;
+    }
     STAMPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&page)
         .copied()
+}
+
+/// Checks whether every stamped soft-table page in `[first, last)` satisfies
+/// `f(page, stamp)`. Uses the lock-free `STAMPED` bitmap to skip untouched
+/// words without acquiring `STAMPS.read()`.
+pub(crate) fn stamps_each(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) -> bool {
+    if first >= last || !ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    if bits_first() {
+        let mut any_stamped = false;
+        for word in first / 64..last.div_ceil(64) {
+            let low = first.saturating_sub(word * 64).min(64);
+            let high = last.saturating_sub(word * 64).min(64);
+            let mask = if low >= high { 0 } else { (u64::MAX >> (64 - (high - low))) << low };
+            if STAMPED.word(word) & mask != 0 {
+                any_stamped = true;
+                break;
+            }
+        }
+        if !any_stamped {
+            return true;
+        }
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    for (&page, &stamp) in stamps.range(first..last) {
+        if !f(page, stamp) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The other views of the table's pages in `[start, end)` are made read-only
@@ -1004,6 +1038,65 @@ fn guard_views(start: usize, end: usize, told: bool) {
     }
     note_stamped(&open, Seen::Open);
     settle(&waiting, |page| open.contains(&page));
+}
+
+/// Bulk version of [`guard_views`] (`told = true`) over many `[start, end)`
+/// spans at once (called from `Batch::refresh_spans` before fanning out to
+/// refresh workers): merges touching spans, collects waiting pages once, and
+/// issues ONE coalesced `watch::guard_soft_aliases_ranges` call so contiguous
+/// 64 KiB page-pool blocks share a single `VirtualProtect` TLB shootdown and
+/// refresh workers do not race for `BUSY` claims on overlapping pool blocks.
+pub(crate) fn guard_views_ranges(ranges: &[(usize, usize)]) {
+    if !ANY.load(Ordering::Acquire) || ranges.is_empty() || every_time() {
+        return;
+    }
+    let mut page_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(s, e)| s < e)
+        .map(|&(s, e)| (s / PAGE, e.div_ceil(PAGE)))
+        .collect();
+    if page_ranges.is_empty() {
+        return;
+    }
+    page_ranges.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..page_ranges.len() {
+        if page_ranges[r].0 <= page_ranges[w].1 {
+            page_ranges[w].1 = page_ranges[w].1.max(page_ranges[r].1);
+        } else {
+            w += 1;
+            page_ranges[w] = page_ranges[r];
+        }
+    }
+    page_ranges.truncate(w + 1);
+
+    // (Before the views are guarded: see [`waiting`].)
+    let mut waiting_all = Vec::new();
+    for &(first, last) in &page_ranges {
+        waiting_all.extend(waiting(first, last));
+    }
+    let (mut done, mut open) = (Vec::new(), Vec::new());
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges(ranges) {
+        if opened {
+            done.push(page / PAGE);
+        }
+        if !covered {
+            open.push(page / PAGE);
+        }
+    }
+    done.sort_unstable();
+    done.dedup();
+    open.sort_unstable();
+    open.dedup();
+    let guarded_by_another: Vec<usize> = waiting_all
+        .iter()
+        .map(|w| w.0)
+        .filter(|page| SOFT.get(*page) && done.binary_search(page).is_err() && open.binary_search(page).is_err())
+        .collect();
+    note(&guarded_by_another, Seen::Done);
+    note_stamped(&done, Seen::Done);
+    note_stamped(&open, Seen::Open);
+    settle(&waiting_all, |page| open.binary_search(&page).is_ok());
 }
 
 /// Before an answer about `[start, end)` ([`writes`], [`before_merge`]):
@@ -1074,16 +1167,37 @@ fn look_again() {
     if waiting.is_empty() {
         return;
     }
+    let active: Vec<usize> = waiting
+        .iter()
+        .map(|w| w.0)
+        .filter(|&page| SOFT.get(page))
+        .collect();
+    if active.is_empty() {
+        settle(&waiting, |_| false);
+        return;
+    }
+    let ranges: Vec<(usize, usize)> = active
+        .iter()
+        .map(|&page| (page * PAGE, (page + 1) * PAGE))
+        .collect();
+    let answered = crate::watch::guard_soft_aliases_ranges(&ranges);
     let (mut done, mut guarded_by_another, mut still) = (Vec::new(), Vec::new(), Vec::new());
-    for &(page, _) in waiting.iter().filter(|w| SOFT.get(w.0)) {
+    let mut ai = 0usize;
+    for &page in &active {
         let at = page * PAGE;
-        let answered = crate::watch::guard_soft_aliases(at, at + PAGE);
-        if answered.is_empty() {
+        while ai < answered.len() && answered[ai].0 < at {
+            ai += 1;
+        }
+        let start_ai = ai;
+        while ai < answered.len() && answered[ai].0 == at {
+            ai += 1;
+        }
+        if start_ai == ai {
             guarded_by_another.push(page);
             continue;
         }
         done.push(page);
-        if answered.iter().any(|a| !a.2) {
+        if answered[start_ai..ai].iter().any(|a| !a.2) {
             still.push(page);
         }
     }

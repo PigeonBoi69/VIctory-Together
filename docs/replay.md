@@ -168,7 +168,7 @@ and which buffers' bytes the CPU wrote before each submission (and where in
 
 What the face network makes of its controls, for example (capture-1: the
 face's 160 controls are halves 800 to 959 of #56405). Captures recorded before
-the sizes of views in tables were entered (`VICTORY_TABLE_SIZES`) show the face
+the sizes of views in tables were entered show the face
 at rest whatever its controls: of it only lashes, brow hair and eyes move. Their
 skin moves with the head's skinning shader (`36e010b53acffd77`) translated
 again with `VICTORY_SIZE_FROM_TABLE=0` (`--retranslate`, then `--shaders`):
@@ -179,15 +179,23 @@ The `--diverge` family runs the recorded copies without the merge.
 
 ## Limits
 
-- Not recorded, but reported when used: reserved (tiled) resources, bundles,
-  ray tracing, render passes, predication, stream output,
-  `ClearUnorderedAccessView`, shading rate, newer creation methods
-  (`CreateCommittedResource1` and on).
+- Not recorded, but reported when used: bundles, ray tracing, render passes,
+  predication, stream output, `ClearUnorderedAccessView`, shading rate, newer
+  creation methods (`CreateCommittedResource1` and on), `CopyTileMappings`.
+- Reserved (tiled) resources are recorded with the tiles mapped into them by
+  the time the frame is written (`UpdateTileMappings`, each region once, in
+  order); the replay maps each mapped region to a heap of its own in the
+  card's memory. Of a reserved buffer only the mapped tiles' contents are
+  kept: the ray tracing arenas' pool (`VICTORY_BVH_ONE_ARENA`, on) is 2 GB of
+  addresses of which a part has tiles. Captures made before this lack the
+  pool: their traces read nothing (0.1-0.2 ms each instead of milliseconds).
+  Not followed: ranges that skip or reuse tiles (reported), mappings made
+  without start coordinates (reported).
 - Enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`; the host layer
   makes global ones) are recorded and replayed as they were; layouts they give
   textures are not followed as states are. Captures made before this have
   them under "not recorded"; such a capture replays without those waits.
-- Memory the host made not resident (`VICTORY_WAIT_RESIDENT`) is made
+- Memory the host made not resident is made
   resident.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.

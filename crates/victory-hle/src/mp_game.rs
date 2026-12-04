@@ -190,7 +190,15 @@ fn read_camera() -> Option<CameraBasis> {
     CAMERA_MAX_BITS.fetch_max(distance(cam.pos, pose.pos).to_bits(), Relaxed);
     CAMERA_OK.fetch_add(1, Relaxed);
     *CAMERA_LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
-    Some(cam)
+    // The picture being drawn over was made from the camera of a frame or so before: that one.
+    static HISTORY: std::sync::Mutex<std::collections::VecDeque<CameraBasis>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    let lag = crate::title_cheats::camera_lag();
+    let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    history.push_back(cam);
+    while history.len() > lag + 1 {
+        history.pop_front();
+    }
+    history.front().copied()
 }
 
 /// Whether the camera's position in `matrix` is near the ped (to tell the two
@@ -250,6 +258,11 @@ fn run(base: usize, cfg: &Config) {
     let mut reads = 0u64;
     // Since when the player has been read without a break: the world is loaded.
     let mut in_world_since: Option<Instant> = None;
+    // The car we are in now (its place), and each remote car's last place and velocity.
+    let mut my_car: Option<[f32; 3]> = None;
+    // Whether we drive it (not a passenger).
+    let mut my_driving = false;
+    let mut car_track: std::collections::HashMap<u8, (Instant, [f32; 3], [f32; 3])> = std::collections::HashMap::new();
     loop {
         std::thread::sleep(READ_EVERY);
         let ped = pointer(base + PLAYER_PED);
@@ -271,6 +284,9 @@ fn run(base: usize, cfg: &Config) {
             let driving = vehicle != 0;
             // Driving: the car's own place, heading, tilt and model.
             let car = driving.then(|| read(vehicle, READ_BYTES)).flatten().and_then(|b| Some((pose(&b)?, tilt(&b)?)));
+            my_car = car.map(|(c, _)| c.pos);
+            // (A car read with no seat known: taken as driven, as before.)
+            my_driving = driving && crate::title_cheats::local_seat(base).is_none_or(|s| s.0);
             let (at, heading, pitch, roll) = match car {
                 Some((c, (pitch, roll))) => (c.pos, c.heading, pitch, roll),
                 None => (p.pos, p.heading, 0.0, 0.0),
@@ -283,7 +299,7 @@ fn run(base: usize, cfg: &Config) {
                 vehicle: model,
                 pitch,
                 roll,
-                flags: if driving { flags::IN_VEHICLE | flags::DRIVER } else { 0 },
+                flags: if driving { flags::IN_VEHICLE | if my_driving { flags::DRIVER } else { 0 } } else { 0 },
                 wanted: crate::title_cheats::local_wanted().unwrap_or(0),
                 motion: motion_of(speed, driving),
                 clock_s: crate::title_cheats::clock_now(base).unwrap_or(proto::NO_CLOCK),
@@ -349,7 +365,7 @@ fn run(base: usize, cfg: &Config) {
         // world (VICTORY_MP_PUPPETS=1): the cheats' tick on the game's update puts it at the
         // position given here.
         // (A player driving gets a car of their model instead: `set_remote_cars`.)
-        let near: Vec<(u8, victory_mp::Sample)> = session
+        let mut near: Vec<(u8, victory_mp::Sample)> = session
             .players()
             .into_iter()
             .filter_map(|p| {
@@ -357,14 +373,70 @@ fn run(base: usize, cfg: &Config) {
                 (distance(s.pos, me.pos) <= PUPPET_MAX_M).then_some((p.id, s))
             })
             .collect();
+        // Drivers first (a car is its driver's), then by id: the same order in every game.
+        near.sort_by_key(|(id, s)| (s.flags & flags::DRIVER == 0, *id));
         let in_car = |s: &victory_mp::Sample| s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
-        crate::title_cheats::set_puppets(near.iter().filter(|(_, s)| !in_car(s)).map(|(id, s)| (*id, s.pos, s.heading, s.speed)).collect());
-        crate::title_cheats::set_remote_cars(
-            near.iter()
-                .filter(|(_, s)| in_car(s))
-                .map(|(id, s)| crate::title_cheats::CarTarget { player: *id, hash: s.vehicle, pos: s.pos, heading: s.heading, pitch: s.pitch, roll: s.roll })
-                .collect(),
-        );
+
+        // One car per real car: a player whose car is where ours is rides with us (no copy of
+        // it is made); two players whose cars are at the same place share one (the first's).
+        let mut cars: Vec<crate::title_cheats::CarTarget> = Vec::new();
+        let now = Instant::now();
+        for (id, s) in near.iter().filter(|(_, s)| in_car(s)) {
+            let with_us = my_car.is_some_and(|c| distance(c, s.pos) < SAME_CAR_M);
+            let shared = cars.iter().any(|c| distance(c.pos, s.pos) < SAME_CAR_M);
+            if with_us || shared {
+                continue;
+            }
+            // Its velocity, smoothed, for the placement between our reads.
+            let vel = match car_track.get(id) {
+                Some(&(t, was, v)) => {
+                    let dt = now.duration_since(t).as_secs_f32().max(0.001);
+                    let raw = [0, 1, 2].map(|i| (s.pos[i] - was[i]) / dt);
+                    if raw.iter().any(|v| v.abs() > 120.0) {
+                        [0.0; 3]
+                    } else {
+                        [0, 1, 2].map(|i| v[i] * 0.6 + raw[i] * 0.4)
+                    }
+                }
+                None => [0.0; 3],
+            };
+            car_track.insert(*id, (now, s.pos, vel));
+            cars.push(crate::title_cheats::CarTarget {
+                player: *id,
+                hash: s.vehicle,
+                pos: s.pos,
+                vel,
+                at: now,
+                heading: s.heading,
+                pitch: s.pitch,
+                roll: s.roll,
+            });
+        }
+        // (One at a time for now: the game keeps one car of its cheat spawner, so a second
+        // would take the first's place, back and forth. The nearest is shown.)
+        if let Some(me) = local {
+            cars.sort_by(|a, b| distance(a.pos, me.pos).total_cmp(&distance(b.pos, me.pos)));
+            cars.truncate(1);
+        }
+        car_track.retain(|id, _| cars.iter().any(|c| c.player == *id));
+        // Each remote player's character: on foot, or in the seat of the car they are in.
+        use crate::title_cheats::SeatIn;
+        let seat_of = |id: u8, s: &victory_mp::Sample| -> Option<SeatIn> {
+            if !in_car(s) {
+                return None;
+            }
+            if my_car.is_some_and(|c| distance(c, s.pos) < SAME_CAR_M) {
+                return Some(if !my_driving && s.flags & flags::DRIVER != 0 { SeatIn::OursDriving } else { SeatIn::Ours });
+            }
+            match cars.iter().find(|c| distance(c.pos, s.pos) < SAME_CAR_M) {
+                Some(c) if c.player == id => Some(SeatIn::OwnCar),
+                Some(c) => Some(SeatIn::With(c.player)),
+                // (Its car is not shown: the character waits where it is.)
+                None => Some(SeatIn::OwnCar),
+            }
+        };
+        crate::title_cheats::set_puppets(near.iter().map(|(id, s)| (*id, s.pos, s.heading, s.speed, seat_of(*id, s))).collect());
+        crate::title_cheats::set_remote_cars(cars);
         // Where each other player is drawn now, for the markers.
         feed::publish_marker_players(
             test_markers
@@ -374,7 +446,9 @@ fn run(base: usize, cfg: &Config) {
                     p.sample.map(|s| MarkerPlayer {
                         id: p.id,
                         name: p.name,
-                        pos: s.pos,
+                        // Over their stand-in where there is one (the tag on the character the
+                        // game draws, which the sent position only nears).
+                        pos: crate::title_cheats::puppet_pos(p.id).unwrap_or(s.pos),
                         dist: local.map(|me| distance(s.pos, me.pos)),
                         puppet: crate::title_cheats::puppet_active(p.id),
                         in_vehicle: s.flags & flags::IN_VEHICLE != 0,
@@ -465,6 +539,9 @@ fn send_saves(server: std::net::SocketAddr) {
         }
     });
 }
+
+/// Two cars this near (metres) are the same car: a remote player in ours, or two in one.
+const SAME_CAR_M: f32 = 4.0;
 
 /// Said once: the first drive's model and tilt.
 static SAID_CAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
