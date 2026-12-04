@@ -66,6 +66,9 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// How often the local player is handed to the session.
 const READ_EVERY: Duration = Duration::from_millis(50);
+/// How long a player read in the same place keeps their last speed (the game moves them less
+/// often than we read when it runs under 20 fps).
+const SAME_PLACE_HOLD: Duration = Duration::from_millis(300);
 const SHOW_EVERY: Duration = Duration::from_millis(250);
 const LOG_EVERY: Duration = Duration::from_secs(10);
 const SECTION: &str = "Multiplayer (VICTORY_MP)";
@@ -250,7 +253,7 @@ fn run(base: usize, cfg: &Config) {
     }
     feed::set_camera_reader(read_camera);
     let (mut last_show, mut last_log) = (Instant::now() - SHOW_EVERY, Instant::now());
-    let mut previous: Option<(Instant, [f32; 3])> = None;
+    let mut previous: Option<(Instant, [f32; 3], f32)> = None;
     let mut test_alive: Vec<bool> = Vec::new();
     let mut test_seen: std::collections::HashMap<usize, Instant> = std::collections::HashMap::new();
     let mut test_dumped: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -266,7 +269,11 @@ fn run(base: usize, cfg: &Config) {
     loop {
         std::thread::sleep(READ_EVERY);
         let ped = pointer(base + PLAYER_PED);
-        let read_now = read(ped, READ_BYTES).and_then(|b| pose(&b));
+        // (A game loaded with the player already in a seat keeps no place in the ped: the car's.)
+        let read_now = read(ped, READ_BYTES).and_then(|b| pose(&b)).or_else(|| {
+            let vehicle = pointer(base + PLAYER_VEHICLE);
+            (vehicle != 0).then(|| read(vehicle, READ_BYTES).and_then(|b| pose(&b))).flatten()
+        });
         if read_now.is_none() {
             in_world_since = None;
         }
@@ -274,12 +281,17 @@ fn run(base: usize, cfg: &Config) {
             local = Some(p);
             in_world_since.get_or_insert_with(Instant::now);
             let now = Instant::now();
-            // Speed from where the ped was last time (the game's own value is not known).
-            let speed = previous.map_or(0.0, |(t, was)| {
-                let dt = now.duration_since(t).as_secs_f32().max(0.001);
-                (distance(p.pos, was) / dt).min(300.0)
-            });
-            previous = Some((now, p.pos));
+            // Speed from where the ped was when it last moved (the game's own value is not known).
+            // Read faster than the game updates (it runs slower than our reads), two reads can
+            // find it in the same place: that is not standing still, the last speed holds.
+            let speed = match previous {
+                Some((t, was, last)) if p.pos == was && now.duration_since(t) < SAME_PLACE_HOLD => last,
+                Some((t, was, _)) => (distance(p.pos, was) / now.duration_since(t).as_secs_f32().max(0.001)).min(300.0),
+                None => 0.0,
+            };
+            if previous.is_none_or(|(t, was, _)| p.pos != was || now.duration_since(t) >= SAME_PLACE_HOLD) {
+                previous = Some((now, p.pos, speed));
+            }
             let vehicle = pointer(base + PLAYER_VEHICLE);
             let driving = vehicle != 0;
             // Driving: the car's own place, heading, tilt and model.

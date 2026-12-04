@@ -242,6 +242,12 @@ fn seat_bad(vehicle: usize, seat: u32) -> bool {
     bad.iter().any(|b| b.0 == vehicle && b.1 == seat)
 }
 
+/// How near (metres) a car of a remote driver's model must be to be taken as theirs.
+const ADOPT_CAR_M: f32 = 3.5;
+
+/// How long a walking stand-in keeps walking after its speed drops (ms).
+const WALK_HOLD_MS: u64 = 600;
+
 /// The highest seat number tried.
 const SEAT_MAX: u32 = 9;
 /// A model index that names no model.
@@ -1456,6 +1462,8 @@ struct RemoteCar {
     info: usize,
     /// (slot, id): a slot the game reuses (it keeps one cheat vehicle) gets a new id.
     before: Vec<(usize, u32)>,
+    /// A car that was already there (ours, left where they sit in it): taken, never removed.
+    adopted: bool,
 }
 
 /// The held request's handle for the game (zeroed, at a fixed address).
@@ -1804,7 +1812,7 @@ fn car_tick(base: usize) {
         if !keep {
             drop_request(base, c.request);
             // Its driver left (or changed car): the car goes too, unless we sit in it.
-            if c.vehicle != 0 && c.vehicle != in_ours && car_alive(c) {
+            if c.vehicle != 0 && c.vehicle != in_ours && !c.adopted && car_alive(c) {
                 delete_entity(base, c.vehicle);
                 tracing::info!(player = c.target.player, vehicle = format_args!("{:#x}", c.vehicle), "multiplayer: a remote driver's car is removed (they left or changed car)");
             }
@@ -1826,6 +1834,7 @@ fn car_tick(base: usize) {
                 pending_ms: 0,
                 info: 0,
                 before: Vec::new(),
+                adopted: false,
             }),
         }
     }
@@ -1854,7 +1863,7 @@ fn car_tick(base: usize) {
             && let Some(r) = REMAKE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|r| r.0 == c.target.player && !r.2)
         {
             r.2 = true;
-            if c.vehicle != in_ours && car_alive(c) {
+            if c.vehicle != in_ours && !c.adopted && car_alive(c) {
                 delete_entity(base, c.vehicle);
             }
             c.vehicle = 0;
@@ -1863,6 +1872,24 @@ fn car_tick(base: usize) {
         if c.vehicle != 0 && (peek(c.vehicle, 8) != Some(c.class) || peek(c.vehicle + ENTITY_ID, 4) != Some(u64::from(c.id))) {
             tracing::info!(player = c.target.player, "multiplayer: a remote player's car went; another is made");
             c.vehicle = 0;
+        }
+        // A car of their model already where they are (ours, which we got out of while they
+        // sat in it in their game): that one is theirs, so no copy is made on top of it.
+        if c.vehicle == 0 && c.pending_ms == 0 {
+            let here = live_vehicles(base).into_iter().find(|(v, _, _)| {
+                !theirs.contains(v)
+                    && *v != in_ours
+                    && vehicle_model_hash(*v) == Some(c.target.hash)
+                    && player_world(*v).is_some_and(|(p, _)| ((p[0] - c.target.pos[0]).powi(2) + (p[1] - c.target.pos[1]).powi(2)).sqrt() < ADOPT_CAR_M)
+            });
+            if let Some((v, id, class)) = here {
+                (c.vehicle, c.id, c.class) = (v, id, class);
+                c.adopted = true;
+                drop_request(base, c.request);
+                c.request = 0;
+                theirs.push(v);
+                tracing::info!(player = c.target.player, vehicle = format_args!("{v:#x}"), "multiplayer: a remote driver sits in a car already here (ours, or one left there); no copy is made");
+            }
         }
         // Asked: the new vehicle of the model, when the game has made it (up to 5 s).
         if c.vehicle == 0 && c.pending_ms != 0 {
@@ -3983,6 +4010,9 @@ struct Puppet {
     brought_ms: u64,
     /// Given `walk_task` (its player moves), not `task`.
     walking: bool,
+    /// When its speed was last over the walk threshold (ms since start): it keeps walking a
+    /// moment after, through the zero speeds a sender reading faster than its game moves sends.
+    fast_ms: u64,
 }
 
 /// Where a remote player sits.
@@ -4053,7 +4083,7 @@ pub(crate) fn set_puppets(targets: Vec<(u8, [f32; 3], f32, f32, Option<SeatIn>)>
                 p.speed = speed;
                 p.seat = seat;
             }
-            None => puppets.push(Puppet { player, target, heading, speed, ped: 0, ped_id: 0, tasked: 0, seat, seated_in: 0, seat_asked_ms: 0, calmed_ms: 0, refusals: 0, seat_index: u32::MAX, brought_ms: 0, walking: false }),
+            None => puppets.push(Puppet { player, target, heading, speed, ped: 0, ped_id: 0, tasked: 0, seat, seated_in: 0, seat_asked_ms: 0, calmed_ms: 0, refusals: 0, seat_index: u32::MAX, brought_ms: 0, walking: false, fast_ms: 0 }),
         }
     }
     PUPPET_COUNT.store(puppets.len(), Relaxed);
@@ -4411,7 +4441,12 @@ fn puppet_tick(base: usize) {
         }
         // Moving: the game's walk; standing (below half the speed it starts at): `task=`.
         let was_walking = mine[i].walking;
-        mine[i].walking = !opts.walk_task.is_empty() && if was_walking { mine[i].speed > opts.walk_from * 0.5 } else { mine[i].speed > opts.walk_from };
+        let now_ms = millis_since_start();
+        let fast = mine[i].speed > if was_walking { opts.walk_from * 0.5 } else { opts.walk_from };
+        if fast {
+            mine[i].fast_ms = now_ms;
+        }
+        mine[i].walking = !opts.walk_task.is_empty() && (fast || (was_walking && now_ms.saturating_sub(mine[i].fast_ms) < WALK_HOLD_MS));
         if mine[i].walking != was_walking {
             tracing::info!(player = mine[i].player, ped = format_args!("{:#x}", mine[i].ped), walking = mine[i].walking, speed = mine[i].speed, "multiplayer: a remote player's stand-in walks or stands");
         }
@@ -4441,6 +4476,7 @@ fn puppet_tick(base: usize) {
             p.seat_index = m.seat_index;
             p.brought_ms = m.brought_ms;
             p.walking = m.walking;
+            p.fast_ms = m.fast_ms;
         }
     }
 }
